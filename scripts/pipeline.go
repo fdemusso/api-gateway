@@ -28,7 +28,6 @@ var stageDirs = []string{
 	"stages/02_execution/output",
 	"stages/03_review",
 	"stages/03_review/output",
-	"docs/Sprints",
 }
 
 const (
@@ -109,7 +108,7 @@ func cmdReset() {
 	fmt.Printf("%s AI Pipeline — Feature Reset %s\n", colorBgCyan, colorReset)
 	verifyDirs()
 
-	sprintName, destDir := archiveSprint(true)
+	_, destDir := archiveSprint(true)
 
 	// Archive the backlog (feature is closing)
 	fmt.Printf("%s[~]%s Archiving backlog/ROADMAP...\n", colorCyan, colorReset)
