@@ -1,0 +1,25 @@
+# macOS system files
+.DS_Store
+
+# Local configuration overrides (configs/gateway.yaml is untracked)
+configs/gateway.yaml
+
+# Go build binaries & outputs
+bin/
+gateway
+*.out
+*.test
+*.prof
+
+# Test coverage reports
+coverage.out
+coverage.html
+
+# Local IDEs configuration
+.idea/
+.vscode/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
