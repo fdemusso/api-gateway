@@ -1,0 +1,3 @@
+#!/bin/bash
+# Helper per eseguire la pipeline in Go in modo abbreviato
+exec go run "$(dirname "$0")/scripts/pipeline.go" "$@"

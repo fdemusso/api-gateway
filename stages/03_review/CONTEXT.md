@@ -38,8 +38,9 @@ Structure (strict):
 
 ## Handoff (Human Gate)
 After writing the report, STOP. Do not merge, do not archive. The human reviews the verdict and decides:
-- PASS on an intermediate sprint of a multi-sprint feature -> human merges the branch, moves the sprint plan to `docs/Sprints/`, keeps the feature brief + ROADMAP, and re-launches stage 01 for the next pending sprint.
-- PASS on the final (or only) sprint -> human merges, archives everything to `docs/Sprints/`, clears the stage output folders, and closes the feature.
+- PASS on an intermediate sprint of a multi-sprint feature -> human merges the branch, then runs `./pipeline next` (archives this sprint, keeps brief + ROADMAP; stage 01 then plans the next sprint).
+- PASS on the final (or only) sprint -> human merges, then runs `./pipeline reset` (archives everything to docs/Sprints/ and closes the feature).
 - REWORK_CODE -> human re-launches stage 02 in rework mode.
 - REWORK_PLAN -> human re-launches stage 01 against rejections.md.
-There is no automated `pipeline next`/`pipeline reset` tool in this project (deliberate: building one is not justified at this scale, per YAGNI). Archiving is a couple of manual `git mv`/`rm` commands until the friction actually earns a script.
+NEVER run `./pipeline` commands yourself: they are the human confirmation gates of the pipeline.
+
