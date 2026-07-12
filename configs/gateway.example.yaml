@@ -1,0 +1,8 @@
+listen_addr: ":8080"
+shutdown_drain_timeout: "5s"
+max_request_body_bytes: 1048576
+upstream_request_timeout: "15s"
+routes:
+  - method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"

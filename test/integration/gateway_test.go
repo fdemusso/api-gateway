@@ -1,0 +1,346 @@
+//go:build integration
+
+package integration
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/flaviodemusso/api-gateway/internal/healthcheck"
+	"github.com/flaviodemusso/api-gateway/internal/observability"
+	"github.com/flaviodemusso/api-gateway/internal/platform/httpserver"
+	"github.com/flaviodemusso/api-gateway/internal/proxy"
+	"github.com/flaviodemusso/api-gateway/internal/routing"
+)
+
+const (
+	maxBodyBytes    = 1024
+	upstreamTimeout = 100 * time.Millisecond
+)
+
+// buildGateway mirrors cmd/gateway/main.go's composition: one route per
+// (method, prefix, upstream) tuple, wrapped in the observability middleware.
+func buildGateway(t *testing.T, routes []routing.Route) http.Handler {
+	t.Helper()
+	router := routing.New(routes)
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", healthcheck.Handler())
+	mux.Handle("/", router)
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	return observability.Middleware(logger)(mux)
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse URL %q: %v", raw, err)
+	}
+	return u
+}
+
+type errorBody struct {
+	Error     string `json:"error"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id"`
+}
+
+func decodeError(t *testing.T, r io.Reader) errorBody {
+	t.Helper()
+	var body errorBody
+	if err := json.NewDecoder(r).Decode(&body); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	return body
+}
+
+func TestGateway_SuccessPassthrough(t *testing.T) {
+	var upstreamGotID string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamGotID = r.Header.Get("X-Request-Id")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("hello"))
+	}))
+	defer upstream.Close()
+
+	target := mustParseURL(t, upstream.URL)
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/", Handler: proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 2 * time.Second})},
+	}
+	gw := httptest.NewServer(buildGateway(t, routes))
+	defer gw.Close()
+
+	resp, err := http.Get(gw.URL + "/anything")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Request-Id") == "" {
+		t.Error("expected X-Request-Id response header to be generated")
+	}
+	if upstreamGotID != resp.Header.Get("X-Request-Id") {
+		t.Errorf("upstream saw request id %q, gateway response header had %q", upstreamGotID, resp.Header.Get("X-Request-Id"))
+	}
+}
+
+func TestGateway_RequestIDPropagatedWhenPresent(t *testing.T) {
+	var upstreamGotID string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamGotID = r.Header.Get("X-Request-Id")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	target := mustParseURL(t, upstream.URL)
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/", Handler: proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 2 * time.Second})},
+	}
+	gw := httptest.NewServer(buildGateway(t, routes))
+	defer gw.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, gw.URL+"/", nil)
+	req.Header.Set("X-Request-Id", "client-supplied-id")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.Header.Get("X-Request-Id") != "client-supplied-id" {
+		t.Errorf("response X-Request-Id = %q, want client-supplied-id", resp.Header.Get("X-Request-Id"))
+	}
+	if upstreamGotID != "client-supplied-id" {
+		t.Errorf("upstream saw request id %q, want client-supplied-id", upstreamGotID)
+	}
+}
+
+func TestGateway_UnknownPathReturns404(t *testing.T) {
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/api/", Handler: http.NotFoundHandler()},
+	}
+	gw := httptest.NewServer(buildGateway(t, routes))
+	defer gw.Close()
+
+	resp, err := http.Get(gw.URL + "/nope")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+	body := decodeError(t, resp.Body)
+	if body.Error != "not_found" {
+		t.Errorf("error = %q, want not_found", body.Error)
+	}
+	if body.RequestID == "" {
+		t.Error("expected non-empty request_id in 404 body")
+	}
+}
+
+func TestGateway_MethodMismatchReturns404(t *testing.T) {
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/api/", Handler: http.NotFoundHandler()},
+	}
+	gw := httptest.NewServer(buildGateway(t, routes))
+	defer gw.Close()
+
+	resp, err := http.Post(gw.URL+"/api/things", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (not 405)", resp.StatusCode)
+	}
+}
+
+func TestGateway_OversizedBodyReturns413(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("upstream should not be dialed for oversized body")
+	}))
+	defer upstream.Close()
+
+	target := mustParseURL(t, upstream.URL)
+	routes := []routing.Route{
+		{Method: http.MethodPost, PathPrefix: "/", Handler: proxy.New(target, proxy.Config{MaxRequestBodyBytes: 10, UpstreamTimeout: 2 * time.Second})},
+	}
+	gw := httptest.NewServer(buildGateway(t, routes))
+	defer gw.Close()
+
+	resp, err := http.Post(gw.URL+"/", "application/octet-stream", bytes.NewReader(make([]byte, 1000)))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", resp.StatusCode)
+	}
+	body := decodeError(t, resp.Body)
+	if body.Error != "request_entity_too_large" {
+		t.Errorf("error = %q, want request_entity_too_large", body.Error)
+	}
+}
+
+func TestGateway_UnreachableUpstreamReturns502(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	target := mustParseURL(t, closed.URL)
+	closed.Close()
+
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/", Handler: proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 2 * time.Second})},
+	}
+	gw := httptest.NewServer(buildGateway(t, routes))
+	defer gw.Close()
+
+	resp, err := http.Get(gw.URL + "/")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	body := decodeError(t, resp.Body)
+	if body.Error != "bad_gateway" {
+		t.Errorf("error = %q, want bad_gateway", body.Error)
+	}
+}
+
+func TestGateway_SlowUpstreamReturns504(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	target := mustParseURL(t, upstream.URL)
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/", Handler: proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: upstreamTimeout})},
+	}
+	gw := httptest.NewServer(buildGateway(t, routes))
+	defer gw.Close()
+
+	resp, err := http.Get(gw.URL + "/")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", resp.StatusCode)
+	}
+	body := decodeError(t, resp.Body)
+	if body.Error != "gateway_timeout" {
+		t.Errorf("error = %q, want gateway_timeout", body.Error)
+	}
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("find free port: %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return addr
+}
+
+func waitForListening(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.Dial("tcp", addr)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("server never started listening on %s", addr)
+}
+
+func TestGateway_ShutdownDrainsInFlightRequest(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	target := mustParseURL(t, upstream.URL)
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/", Handler: proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 5 * time.Second})},
+	}
+	handler := buildGateway(t, routes)
+
+	addr := freeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- httpserver.Run(ctx, addr, handler, 2*time.Second) }()
+	waitForListening(t, addr)
+
+	respErr := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(fmt.Sprintf("http://%s/", addr))
+		if err == nil {
+			resp.Body.Close()
+		}
+		respErr <- err
+	}()
+
+	<-started
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	if err := <-respErr; err != nil {
+		t.Errorf("in-flight request failed across shutdown: %v", err)
+	}
+	if err := <-runErr; err != nil {
+		t.Errorf("Run returned error: %v", err)
+	}
+}
+
+func TestGateway_Healthz(t *testing.T) {
+	gw := httptest.NewServer(buildGateway(t, nil))
+	defer gw.Close()
+
+	resp, err := http.Get(gw.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	buf, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(buf), `"status":"ok"`) {
+		t.Errorf("body = %q, want status ok", buf)
+	}
+}

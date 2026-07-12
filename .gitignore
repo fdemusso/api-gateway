@@ -6,7 +6,7 @@ configs/gateway.yaml
 
 # Go build binaries & outputs
 bin/
-gateway
+/gateway
 *.out
 *.test
 *.prof
