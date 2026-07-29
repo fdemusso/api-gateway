@@ -23,3 +23,7 @@ coverage.html
 *.njsproj
 *.sln
 *.sw?
+
+# graphify outputs
+graphify-out/
+

@@ -5,8 +5,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -14,26 +16,39 @@ import (
 
 // Route is a single method + path-prefix mapping to an upstream target.
 type Route struct {
+	// Name is the unique, operator-facing identifier for the route.
+	Name string `yaml:"name"`
 	// Method is the HTTP method to match (e.g., "GET", "POST").
-	Method     string `yaml:"method"`
+	Method string `yaml:"method"`
 	// PathPrefix is the URL path prefix to match.
 	PathPrefix string `yaml:"path_prefix"`
 	// Upstream is the URL of the upstream server to forward matching requests to.
-	Upstream   string `yaml:"upstream"`
+	Upstream string `yaml:"upstream"`
+}
+
+// allowedMethods is the closed set of HTTP methods a route may declare.
+var allowedMethods = map[string]struct{}{
+	http.MethodGet:     {},
+	http.MethodPost:    {},
+	http.MethodPut:     {},
+	http.MethodPatch:   {},
+	http.MethodDelete:  {},
+	http.MethodHead:    {},
+	http.MethodOptions: {},
 }
 
 // Config is the fully parsed, typed gateway configuration.
 type Config struct {
 	// ListenAddr is the network address (host:port) the gateway listens on.
-	ListenAddr             string
+	ListenAddr string
 	// ShutdownDrainTimeout is the duration to allow active connections to finish before shutdown.
-	ShutdownDrainTimeout   time.Duration
+	ShutdownDrainTimeout time.Duration
 	// MaxRequestBodyBytes is the maximum allowed size for request bodies.
-	MaxRequestBodyBytes    int64
+	MaxRequestBodyBytes int64
 	// UpstreamRequestTimeout is the timeout duration for proxy requests to upstream servers.
 	UpstreamRequestTimeout time.Duration
 	// Routes is the list of configured routing rules.
-	Routes                 []Route
+	Routes []Route
 }
 
 // rawConfig mirrors Config but keeps durations as strings, since yaml.v3
@@ -147,19 +162,52 @@ func validate(cfg Config) error {
 	if len(cfg.Routes) == 0 {
 		return errors.New("config: at least one route is required")
 	}
+
+	seenNames := make(map[string]struct{}, len(cfg.Routes))
+	seenPairs := make(map[string]struct{}, len(cfg.Routes))
+
 	for i, r := range cfg.Routes {
-		if r.Method == "" {
-			return fmt.Errorf("config: route %d: method is required", i)
+		if r.Name == "" {
+			return fmt.Errorf("config: route %d: name is required", i)
 		}
-		if r.PathPrefix == "" {
-			return fmt.Errorf("config: route %d: path_prefix is required", i)
+		if _, dup := seenNames[r.Name]; dup {
+			return fmt.Errorf("config: duplicate route name %q", r.Name)
 		}
-		if r.Upstream == "" {
-			return fmt.Errorf("config: route %d: upstream is required", i)
+		seenNames[r.Name] = struct{}{}
+
+		if _, ok := allowedMethods[r.Method]; !ok {
+			return fmt.Errorf("config: route %q: unsupported method %q", r.Name, r.Method)
 		}
-		if _, err := url.Parse(r.Upstream); err != nil {
-			return fmt.Errorf("config: route %d: invalid upstream URL: %w", i, err)
+
+		if err := validatePrefix(r.PathPrefix); err != nil {
+			return fmt.Errorf("config: route %q: path_prefix %q %w", r.Name, r.PathPrefix, err)
 		}
+
+		u, err := url.Parse(r.Upstream)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("config: route %q: invalid upstream URL %q", r.Name, r.Upstream)
+		}
+
+		pairKey := r.Method + " " + r.PathPrefix
+		if _, dup := seenPairs[pairKey]; dup {
+			return fmt.Errorf("config: duplicate route: method %s prefix %q", r.Method, r.PathPrefix)
+		}
+		seenPairs[pairKey] = struct{}{}
+	}
+	return nil
+}
+
+// validatePrefix enforces a canonical path_prefix: leading "/", no trailing
+// "/" except the root, and no "//" segment collapse.
+func validatePrefix(p string) error {
+	if !strings.HasPrefix(p, "/") {
+		return errors.New(`must start with "/"`)
+	}
+	if p != "/" && strings.HasSuffix(p, "/") {
+		return errors.New(`must not end with "/"`)
+	}
+	if strings.Contains(p, "//") {
+		return errors.New(`must not contain "//"`)
 	}
 	return nil
 }

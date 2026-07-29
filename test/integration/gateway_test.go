@@ -13,12 +13,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/flaviodemusso/api-gateway/internal/healthcheck"
 	"github.com/flaviodemusso/api-gateway/internal/observability"
+	"github.com/flaviodemusso/api-gateway/internal/platform/config"
 	"github.com/flaviodemusso/api-gateway/internal/platform/httpserver"
 	"github.com/flaviodemusso/api-gateway/internal/proxy"
 	"github.com/flaviodemusso/api-gateway/internal/routing"
@@ -132,7 +135,7 @@ func TestGateway_RequestIDPropagatedWhenPresent(t *testing.T) {
 
 func TestGateway_UnknownPathReturns404(t *testing.T) {
 	routes := []routing.Route{
-		{Method: http.MethodGet, PathPrefix: "/api/", Handler: http.NotFoundHandler()},
+		{Method: http.MethodGet, PathPrefix: "/api", Handler: http.NotFoundHandler()},
 	}
 	gw := httptest.NewServer(buildGateway(t, routes))
 	defer gw.Close()
@@ -157,7 +160,7 @@ func TestGateway_UnknownPathReturns404(t *testing.T) {
 
 func TestGateway_MethodMismatchReturns404(t *testing.T) {
 	routes := []routing.Route{
-		{Method: http.MethodGet, PathPrefix: "/api/", Handler: http.NotFoundHandler()},
+		{Method: http.MethodGet, PathPrefix: "/api", Handler: http.NotFoundHandler()},
 	}
 	gw := httptest.NewServer(buildGateway(t, routes))
 	defer gw.Close()
@@ -342,5 +345,73 @@ func TestGateway_Healthz(t *testing.T) {
 	buf, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(buf), `"status":"ok"`) {
 		t.Errorf("body = %q, want status ok", buf)
+	}
+}
+
+// TestGateway_ConfigRoutesComposeWithRoutingPrecedence locks the contract
+// between config.Load's route-table guarantees (canonical prefixes, no
+// duplicate (method, prefix) pairs) and routing.New's longest-prefix
+// precedence: a config-loaded table must resolve unambiguously.
+func TestGateway_ConfigRoutesComposeWithRoutingPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "gateway.yaml")
+	body := `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/api"
+    upstream: "http://localhost:9000"
+  - name: "users"
+    method: "GET"
+    path_prefix: "/api/users"
+    upstream: "http://localhost:9001"
+  - name: "admin"
+    method: "GET"
+    path_prefix: "/api/admin"
+    upstream: "http://localhost:9002"
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	routes := make([]routing.Route, len(cfg.Routes))
+	for i, r := range cfg.Routes {
+		name := r.Name
+		routes[i] = routing.Route{
+			Method:     r.Method,
+			PathPrefix: r.PathPrefix,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-Matched-Route", name)
+				w.WriteHeader(http.StatusOK)
+			}),
+		}
+	}
+
+	gw := httptest.NewServer(routing.New(routes))
+	defer gw.Close()
+
+	cases := []struct {
+		path string
+		want string
+	}{
+		{"/api/users/42", "users"},
+		{"/api/admin/settings", "admin"},
+		{"/api/health", "root"},
+		{"/api/users", "users"},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(gw.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		resp.Body.Close()
+		if got := resp.Header.Get("X-Matched-Route"); got != tc.want {
+			t.Errorf("GET %s matched route %q, want %q", tc.path, got, tc.want)
+		}
 	}
 }

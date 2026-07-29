@@ -20,7 +20,7 @@ type Config struct {
 	// MaxRequestBodyBytes is the maximum allowed size (in bytes) for incoming request bodies.
 	MaxRequestBodyBytes int64
 	// UpstreamTimeout is the maximum duration to wait for a response from the upstream server.
-	UpstreamTimeout     time.Duration
+	UpstreamTimeout time.Duration
 }
 
 type upstreamRecorder interface {

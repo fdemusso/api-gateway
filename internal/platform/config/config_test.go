@@ -19,7 +19,8 @@ func writeTempConfig(t *testing.T, body string) string {
 
 const validYAML = `
 routes:
-  - method: "GET"
+  - name: "root"
+    method: "GET"
     path_prefix: "/"
     upstream: "http://localhost:9000"
 `
@@ -51,7 +52,8 @@ listen_addr: ":9090"
 shutdown_drain_timeout: "10s"
 upstream_request_timeout: "2m"
 routes:
-  - method: "GET"
+  - name: "root"
+    method: "GET"
     path_prefix: "/"
     upstream: "http://localhost:9000"
 `)
@@ -72,7 +74,8 @@ func TestLoad_EnvOverridesWinOverFile(t *testing.T) {
 	path := writeTempConfig(t, `
 listen_addr: ":9090"
 routes:
-  - method: "GET"
+  - name: "root"
+    method: "GET"
     path_prefix: "/"
     upstream: "http://localhost:9000"
 `)
@@ -94,20 +97,100 @@ routes:
 
 func TestLoad_ValidationRejectsBadRoute(t *testing.T) {
 	cases := map[string]string{
+		"missing name": `
+routes:
+  - method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`,
+		"duplicate name": `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/api"
+    upstream: "http://localhost:9000"
+  - name: "root"
+    method: "GET"
+    path_prefix: "/api/users"
+    upstream: "http://localhost:9000"
+`,
 		"missing method": `
 routes:
-  - path_prefix: "/"
+  - name: "root"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`,
+		"method not in whitelist": `
+routes:
+  - name: "root"
+    method: "TRACE"
+    path_prefix: "/"
     upstream: "http://localhost:9000"
 `,
 		"missing path_prefix": `
 routes:
-  - method: "GET"
+  - name: "root"
+    method: "GET"
+    upstream: "http://localhost:9000"
+`,
+		"path_prefix missing leading slash": `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "api"
+    upstream: "http://localhost:9000"
+`,
+		"path_prefix trailing slash": `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/api/"
+    upstream: "http://localhost:9000"
+`,
+		"path_prefix double slash": `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/api//x"
     upstream: "http://localhost:9000"
 `,
 		"missing upstream": `
 routes:
-  - method: "GET"
+  - name: "root"
+    method: "GET"
     path_prefix: "/"
+`,
+		"upstream unsupported scheme": `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "ftp://localhost:9000"
+`,
+		"upstream missing host": `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://"
+`,
+		"upstream host-less with port": `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://:9000"
+`,
+		"duplicate method+path_prefix pair": `
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/api"
+    upstream: "http://localhost:9000"
+  - name: "root-again"
+    method: "GET"
+    path_prefix: "/api"
+    upstream: "http://localhost:9001"
 `,
 		"no routes": `
 listen_addr: ":8080"
