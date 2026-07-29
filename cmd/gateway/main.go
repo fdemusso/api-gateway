@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/flaviodemusso/api-gateway/internal/apikeys"
 	"github.com/flaviodemusso/api-gateway/internal/healthcheck"
 	"github.com/flaviodemusso/api-gateway/internal/observability"
 	"github.com/flaviodemusso/api-gateway/internal/platform/config"
@@ -33,6 +34,7 @@ func main() {
 	}
 
 	reg := observability.NewRegistry()
+	apiKeyMiddleware := apikeys.Middleware(cfg.APIKeys)
 
 	var routes []routing.Route
 	for _, r := range cfg.Routes {
@@ -45,7 +47,7 @@ func main() {
 			MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			UpstreamTimeout:     cfg.UpstreamRequestTimeout,
 		})
-		routes = append(routes, routing.Route{Method: r.Method, PathPrefix: r.PathPrefix, Handler: h})
+		routes = append(routes, routing.Route{Method: r.Method, PathPrefix: r.PathPrefix, Handler: apiKeyMiddleware(h)})
 	}
 	router := routing.New(routes)
 

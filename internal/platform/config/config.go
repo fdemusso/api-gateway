@@ -49,6 +49,8 @@ type Config struct {
 	MaxRequestBodyBytes int64
 	// UpstreamRequestTimeout is the timeout duration for proxy requests to upstream servers.
 	UpstreamRequestTimeout time.Duration
+	// APIKeys is the list of valid API keys for authentication.
+	APIKeys []string
 	// Routes is the list of configured routing rules.
 	Routes []Route
 }
@@ -56,12 +58,13 @@ type Config struct {
 // rawConfig mirrors Config but keeps durations as strings, since yaml.v3
 // does not decode time.Duration from values like "5s" natively.
 type rawConfig struct {
-	ListenAddr             string  `yaml:"listen_addr"`
-	MetricsAddr            string  `yaml:"metrics_addr"`
-	ShutdownDrainTimeout   string  `yaml:"shutdown_drain_timeout"`
-	MaxRequestBodyBytes    int64   `yaml:"max_request_body_bytes"`
-	UpstreamRequestTimeout string  `yaml:"upstream_request_timeout"`
-	Routes                 []Route `yaml:"routes"`
+	ListenAddr             string   `yaml:"listen_addr"`
+	MetricsAddr            string   `yaml:"metrics_addr"`
+	ShutdownDrainTimeout   string   `yaml:"shutdown_drain_timeout"`
+	MaxRequestBodyBytes    int64    `yaml:"max_request_body_bytes"`
+	UpstreamRequestTimeout string   `yaml:"upstream_request_timeout"`
+	APIKeys                []string `yaml:"api_keys"`
+	Routes                 []Route  `yaml:"routes"`
 }
 
 const (
@@ -89,6 +92,7 @@ func Load(path string) (Config, error) {
 		ListenAddr:          raw.ListenAddr,
 		MetricsAddr:         raw.MetricsAddr,
 		MaxRequestBodyBytes: raw.MaxRequestBodyBytes,
+		APIKeys:             raw.APIKeys,
 		Routes:              raw.Routes,
 	}
 
@@ -166,10 +170,23 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		cfg.UpstreamRequestTimeout = d
 	}
+	if v := os.Getenv("GATEWAY_API_KEYS"); v != "" {
+		parts := strings.Split(v, ",")
+		keys := make([]string, 0, len(parts))
+		for _, p := range parts {
+			keys = append(keys, strings.TrimSpace(p))
+		}
+		cfg.APIKeys = keys
+	}
 	return nil
 }
 
 func validate(cfg Config) error {
+	for i, k := range cfg.APIKeys {
+		if strings.TrimSpace(k) == "" {
+			return fmt.Errorf("config: api_keys index %d is empty", i)
+		}
+	}
 	if len(cfg.Routes) == 0 {
 		return errors.New("config: at least one route is required")
 	}

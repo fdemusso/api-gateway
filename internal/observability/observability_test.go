@@ -119,6 +119,15 @@ func TestClassifyOutcome(t *testing.T) {
 		wantUpstream  string
 	}{
 		{
+			name:          "unauthorized",
+			status:        http.StatusUnauthorized,
+			routeRecorded: "/api",
+			upRecorded:    "",
+			wantOutcome:   "unauthorized",
+			wantRoute:     "/api",
+			wantUpstream:  "none",
+		},
+		{
 			name:          "no_route_match",
 			status:        http.StatusNotFound,
 			routeRecorded: "",

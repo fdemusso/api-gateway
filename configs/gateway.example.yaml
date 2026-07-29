@@ -3,6 +3,9 @@ metrics_addr: ":9090"
 shutdown_drain_timeout: "5s"
 max_request_body_bytes: 1048576
 upstream_request_timeout: "15s"
+api_keys:
+  - "dev-key-12345"
+  - "dev-key-67890"
 routes:
   - name: "api-root"
     method: "GET"

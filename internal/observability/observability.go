@@ -84,6 +84,9 @@ func classifyOutcome(status int, routeRecorded, upstreamRecorded string) (outcom
 	}
 
 	switch {
+	case status == http.StatusUnauthorized:
+		outcome = "unauthorized"
+		upstreamLabel = "none"
 	case status == http.StatusNotFound && routeRecorded == "":
 		outcome = "no_route_match"
 		routeLabel = "unmatched"

@@ -103,6 +103,36 @@ routes:
 	}
 }
 
+func TestLoad_APIKeys(t *testing.T) {
+	path := writeTempConfig(t, `
+api_keys:
+  - "key1"
+  - "key2"
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.APIKeys) != 2 || cfg.APIKeys[0] != "key1" || cfg.APIKeys[1] != "key2" {
+		t.Errorf("APIKeys = %v, want [key1 key2]", cfg.APIKeys)
+	}
+
+	t.Setenv("GATEWAY_API_KEYS", "envkey1, envkey2")
+	cfgEnv, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with env override: %v", err)
+	}
+	if len(cfgEnv.APIKeys) != 2 || cfgEnv.APIKeys[0] != "envkey1" || cfgEnv.APIKeys[1] != "envkey2" {
+		t.Errorf("APIKeys from env = %v, want [envkey1 envkey2]", cfgEnv.APIKeys)
+	}
+}
+
 func TestLoad_ValidationRejectsBadRoute(t *testing.T) {
 	cases := map[string]string{
 		"missing name": `
@@ -202,6 +232,16 @@ routes:
 `,
 		"no routes": `
 listen_addr: ":8080"
+`,
+		"empty api key": `
+api_keys:
+  - "valid-key"
+  - "  "
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
 `,
 	}
 
