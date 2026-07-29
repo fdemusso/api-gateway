@@ -6,6 +6,9 @@ upstream_request_timeout: "15s"
 api_keys:
   - "dev-key-12345"
   - "dev-key-67890"
+rate_limit:
+  capacity: 100
+  refill_rate_per_sec: 10
 routes:
   - name: "api-root"
     method: "GET"

@@ -18,6 +18,7 @@ import (
 	"github.com/flaviodemusso/api-gateway/internal/platform/httpserver"
 	"github.com/flaviodemusso/api-gateway/internal/platform/logging"
 	"github.com/flaviodemusso/api-gateway/internal/proxy"
+	"github.com/flaviodemusso/api-gateway/internal/ratelimit"
 	"github.com/flaviodemusso/api-gateway/internal/routing"
 )
 
@@ -34,6 +35,11 @@ func main() {
 	}
 
 	reg := observability.NewRegistry()
+	rateLimiter := ratelimit.New(ratelimit.Config{
+		Capacity:         cfg.RateLimit.Capacity,
+		RefillRatePerSec: cfg.RateLimit.RefillRatePerSec,
+	})
+	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
 	apiKeyMiddleware := apikeys.Middleware(cfg.APIKeys)
 
 	var routes []routing.Route
@@ -47,7 +53,11 @@ func main() {
 			MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			UpstreamTimeout:     cfg.UpstreamRequestTimeout,
 		})
-		routes = append(routes, routing.Route{Method: r.Method, PathPrefix: r.PathPrefix, Handler: apiKeyMiddleware(h)})
+		routes = append(routes, routing.Route{
+			Method:     r.Method,
+			PathPrefix: r.PathPrefix,
+			Handler:    apiKeyMiddleware(rateLimitMiddleware(h)),
+		})
 	}
 	router := routing.New(routes)
 

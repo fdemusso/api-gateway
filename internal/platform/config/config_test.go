@@ -47,6 +47,12 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.UpstreamRequestTimeout != defaultUpstreamRequestTimeout {
 		t.Errorf("UpstreamRequestTimeout = %v, want %v", cfg.UpstreamRequestTimeout, defaultUpstreamRequestTimeout)
 	}
+	if cfg.RateLimit.Capacity != 100 {
+		t.Errorf("RateLimit.Capacity = %v, want 100", cfg.RateLimit.Capacity)
+	}
+	if cfg.RateLimit.RefillRatePerSec != 10 {
+		t.Errorf("RateLimit.RefillRatePerSec = %v, want 10", cfg.RateLimit.RefillRatePerSec)
+	}
 }
 
 func TestLoad_DurationParsing(t *testing.T) {
@@ -87,6 +93,8 @@ routes:
 	t.Setenv("GATEWAY_LISTEN_ADDR", ":7070")
 	t.Setenv("GATEWAY_METRICS_ADDR", ":9099")
 	t.Setenv("GATEWAY_UPSTREAM_REQUEST_TIMEOUT", "30s")
+	t.Setenv("GATEWAY_RATE_LIMIT_CAPACITY", "50")
+	t.Setenv("GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SEC", "5")
 
 	cfg, err := Load(path)
 	if err != nil {
@@ -100,6 +108,12 @@ routes:
 	}
 	if cfg.UpstreamRequestTimeout != 30*time.Second {
 		t.Errorf("UpstreamRequestTimeout = %v, want 30s (env override)", cfg.UpstreamRequestTimeout)
+	}
+	if cfg.RateLimit.Capacity != 50 {
+		t.Errorf("RateLimit.Capacity = %v, want 50 (env override)", cfg.RateLimit.Capacity)
+	}
+	if cfg.RateLimit.RefillRatePerSec != 5 {
+		t.Errorf("RateLimit.RefillRatePerSec = %v, want 5 (env override)", cfg.RateLimit.RefillRatePerSec)
 	}
 }
 
@@ -237,6 +251,26 @@ listen_addr: ":8080"
 api_keys:
   - "valid-key"
   - "  "
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`,
+		"rate_limit capacity <= 0": `
+rate_limit:
+  capacity: -1
+  refill_rate_per_sec: 10
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`,
+		"rate_limit refill_rate_per_sec <= 0": `
+rate_limit:
+  capacity: 100
+  refill_rate_per_sec: -1
 routes:
   - name: "root"
     method: "GET"

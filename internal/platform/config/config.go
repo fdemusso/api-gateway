@@ -37,6 +37,12 @@ var allowedMethods = map[string]struct{}{
 	http.MethodOptions: {},
 }
 
+// RateLimitConfig holds token bucket rate limiting parameters.
+type RateLimitConfig struct {
+	Capacity         float64 `yaml:"capacity"`
+	RefillRatePerSec float64 `yaml:"refill_rate_per_sec"`
+}
+
 // Config is the fully parsed, typed gateway configuration.
 type Config struct {
 	// ListenAddr is the network address (host:port) the gateway listens on.
@@ -51,6 +57,8 @@ type Config struct {
 	UpstreamRequestTimeout time.Duration
 	// APIKeys is the list of valid API keys for authentication.
 	APIKeys []string
+	// RateLimit is the token bucket rate limiter configuration.
+	RateLimit RateLimitConfig
 	// Routes is the list of configured routing rules.
 	Routes []Route
 }
@@ -58,13 +66,14 @@ type Config struct {
 // rawConfig mirrors Config but keeps durations as strings, since yaml.v3
 // does not decode time.Duration from values like "5s" natively.
 type rawConfig struct {
-	ListenAddr             string   `yaml:"listen_addr"`
-	MetricsAddr            string   `yaml:"metrics_addr"`
-	ShutdownDrainTimeout   string   `yaml:"shutdown_drain_timeout"`
-	MaxRequestBodyBytes    int64    `yaml:"max_request_body_bytes"`
-	UpstreamRequestTimeout string   `yaml:"upstream_request_timeout"`
-	APIKeys                []string `yaml:"api_keys"`
-	Routes                 []Route  `yaml:"routes"`
+	ListenAddr             string          `yaml:"listen_addr"`
+	MetricsAddr            string          `yaml:"metrics_addr"`
+	ShutdownDrainTimeout   string          `yaml:"shutdown_drain_timeout"`
+	MaxRequestBodyBytes    int64           `yaml:"max_request_body_bytes"`
+	UpstreamRequestTimeout string          `yaml:"upstream_request_timeout"`
+	APIKeys                []string        `yaml:"api_keys"`
+	RateLimit              RateLimitConfig `yaml:"rate_limit"`
+	Routes                 []Route         `yaml:"routes"`
 }
 
 const (
@@ -93,6 +102,7 @@ func Load(path string) (Config, error) {
 		MetricsAddr:         raw.MetricsAddr,
 		MaxRequestBodyBytes: raw.MaxRequestBodyBytes,
 		APIKeys:             raw.APIKeys,
+		RateLimit:           raw.RateLimit,
 		Routes:              raw.Routes,
 	}
 
@@ -140,6 +150,12 @@ func applyDefaults(cfg *Config) {
 	if cfg.UpstreamRequestTimeout == 0 {
 		cfg.UpstreamRequestTimeout = defaultUpstreamRequestTimeout
 	}
+	if cfg.RateLimit.Capacity == 0 {
+		cfg.RateLimit.Capacity = 100
+	}
+	if cfg.RateLimit.RefillRatePerSec == 0 {
+		cfg.RateLimit.RefillRatePerSec = 10
+	}
 }
 
 func applyEnvOverrides(cfg *Config) error {
@@ -178,10 +194,30 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		cfg.APIKeys = keys
 	}
+	if v := os.Getenv("GATEWAY_RATE_LIMIT_CAPACITY"); v != "" {
+		var f float64
+		if _, err := fmt.Sscanf(v, "%f", &f); err != nil {
+			return fmt.Errorf("config: parse GATEWAY_RATE_LIMIT_CAPACITY: %w", err)
+		}
+		cfg.RateLimit.Capacity = f
+	}
+	if v := os.Getenv("GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SEC"); v != "" {
+		var f float64
+		if _, err := fmt.Sscanf(v, "%f", &f); err != nil {
+			return fmt.Errorf("config: parse GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SEC: %w", err)
+		}
+		cfg.RateLimit.RefillRatePerSec = f
+	}
 	return nil
 }
 
 func validate(cfg Config) error {
+	if cfg.RateLimit.Capacity <= 0 {
+		return errors.New("config: rate_limit capacity must be > 0")
+	}
+	if cfg.RateLimit.RefillRatePerSec <= 0 {
+		return errors.New("config: rate_limit refill_rate_per_sec must be > 0")
+	}
 	for i, k := range cfg.APIKeys {
 		if strings.TrimSpace(k) == "" {
 			return fmt.Errorf("config: api_keys index %d is empty", i)

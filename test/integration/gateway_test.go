@@ -19,11 +19,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/flaviodemusso/api-gateway/internal/apikeys"
 	"github.com/flaviodemusso/api-gateway/internal/healthcheck"
 	"github.com/flaviodemusso/api-gateway/internal/observability"
 	"github.com/flaviodemusso/api-gateway/internal/platform/config"
 	"github.com/flaviodemusso/api-gateway/internal/platform/httpserver"
 	"github.com/flaviodemusso/api-gateway/internal/proxy"
+	"github.com/flaviodemusso/api-gateway/internal/ratelimit"
 	"github.com/flaviodemusso/api-gateway/internal/routing"
 )
 
@@ -470,3 +472,71 @@ func TestGateway_MetricsEndpointExposesTelemetry(t *testing.T) {
 		t.Errorf("metrics output missing success sample:\n%s", body)
 	}
 }
+
+func TestGateway_RateLimitingEnforced(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	reg := observability.NewRegistry()
+	target := mustParseURL(t, upstream.URL)
+
+	rateLimiter := ratelimit.New(ratelimit.Config{
+		Capacity:         1.0,
+		RefillRatePerSec: 1.0,
+	})
+	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
+	apiKeyMiddleware := apikeys.Middleware([]string{"valid-key"})
+
+	proxyHandler := proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 2 * time.Second})
+
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/api", Handler: apiKeyMiddleware(rateLimitMiddleware(proxyHandler))},
+	}
+
+	gw := httptest.NewServer(buildGatewayWithRegistry(t, routes, reg))
+	defer gw.Close()
+
+	// Request 1: Valid key, 1st request -> 200 OK
+	req1, _ := http.NewRequest(http.MethodGet, gw.URL+"/api/data", nil)
+	req1.Header.Set("X-API-Key", "valid-key")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("req1: %v", err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Errorf("req1 status = %d, want 200", resp1.StatusCode)
+	}
+
+	// Request 2: Valid key, 2nd request immediately -> 429 Too Many Requests
+	req2, _ := http.NewRequest(http.MethodGet, gw.URL+"/api/data", nil)
+	req2.Header.Set("X-API-Key", "valid-key")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("req2: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("req2 status = %d, want 429", resp2.StatusCode)
+	}
+	if resp2.Header.Get("Retry-After") == "" {
+		t.Errorf("expected Retry-After header on 429 response")
+	}
+
+	// Verify metrics recorded outcome="rate_limited"
+	metricsGw := httptest.NewServer(reg.Handler())
+	defer metricsGw.Close()
+	mResp, err := http.Get(metricsGw.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	mBody, _ := io.ReadAll(mResp.Body)
+	if !strings.Contains(string(mBody), `outcome="rate_limited"`) {
+		t.Errorf("metrics missing outcome=\"rate_limited\":\n%s", mBody)
+	}
+}
+

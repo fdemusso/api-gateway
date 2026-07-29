@@ -128,6 +128,15 @@ func TestClassifyOutcome(t *testing.T) {
 			wantUpstream:  "none",
 		},
 		{
+			name:          "rate_limited",
+			status:        http.StatusTooManyRequests,
+			routeRecorded: "/api",
+			upRecorded:    "",
+			wantOutcome:   "rate_limited",
+			wantRoute:     "/api",
+			wantUpstream:  "none",
+		},
+		{
 			name:          "no_route_match",
 			status:        http.StatusNotFound,
 			routeRecorded: "",

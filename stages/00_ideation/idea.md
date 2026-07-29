@@ -1,65 +1,33 @@
-Il prossimo passo è aggiungere observability minima vera, non altra logica di routing. Hai già chiuso il cuore del gateway; ora serve rendere il sistema leggibile e debuggabile in modo coerente con le failure contract che hai appena stabilito.
+Perfetto: **questa fase è chiusa**.
 
-Prossima slice
-La prossima idea/sprint dovrebbe essere:
+## Stato
+Hai implementato la slice di **API Key Authentication baseline**.
 
-Request observability baseline
+## Cosa comporta
+Ora il gateway ha:
+- controllo globale su `X-API-Key`
+- confronto constant-time
+- chiavi statiche caricate all’avvio
+- nessun hot-reload
+- `401 Unauthorized` con body generico
+- outcome `unauthorized` nei log/metriche
+- `:9090` isolata dall’auth
+- nessun bypass sul data port `:8080`
 
-structured JSON logging completo
+## Prossimo passo
+La prossima slice sensata è:
 
-request correlation propagata
+**Rate limiting baseline**
 
-metriche minime per request outcome
+## Ordine consigliato
+1. Rate limiting per API key
+2. Poi rate limiting per route
+3. Poi eventualmente JWT se vuoi aggiungere un secondo modello auth
+4. Poi retries / circuit breaker
 
-timing per route e upstream
+## Scelta consigliata per il limite
+Per non allargare troppo il dominio:
+- **prima solo per API key**
+- niente per-route, niente per-IP, niente bucket multipli ancora
 
-error labels coerenti con 404 / 413 / 502 / 504
-
-Perché questa e non altro
-Dopo il routing deterministico, il valore più alto è capire cosa succede quando una request passa nel gateway. Senza questa slice, ogni bug futuro nel matching o nel proxying ti costerà molto più tempo da diagnosticare.
-
-Cosa deve includere
-X-Request-Id sempre presente
-
-log JSON con method, path, route_name, status, latency, upstream, request_id
-
-conteggio per status class o outcome
-
-eventualmente una singola requests_total e request_duration_ms per route/outcome
-
-nessun tracing distribuito ancora
-
-nessun dashboard obbligatorio
-
-nessun metrics stack pesante
-
-Cosa non deve entrare
-auth
-
-rate limiting
-
-retries
-
-circuit breaker
-
-cache
-
-admin API
-
-dynamic config
-
-tracing completo
-
-Prometheus/Grafana “enterprise setup” se non hai già il bisogno reale
-
-Perché è il momento giusto
-L’API gateway, per essere credibile, deve produrre segnali utili quando qualcosa va storto. I gateway seri trattano logs, metrics e correlation IDs come il minimo per operare e fare troubleshooting.
-
-Sequenza consigliata
-Observability baseline
-
-Poi, se serve davvero, route-specific request counters / histograms più rifinite
-
-Solo dopo, eventuale tracing distribuito
-
-Quindi: prossimo passo = observability minima, non nuove feature di routing.
+Quindi: **prossimo step = rate limiting semplice e globale per chiave API**.
