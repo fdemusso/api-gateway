@@ -36,13 +36,18 @@ const (
 // (method, prefix, upstream) tuple, wrapped in the observability middleware.
 func buildGateway(t *testing.T, routes []routing.Route) http.Handler {
 	t.Helper()
+	return buildGatewayWithRegistry(t, routes, observability.NewRegistry())
+}
+
+func buildGatewayWithRegistry(t *testing.T, routes []routing.Route, reg *observability.Registry) http.Handler {
+	t.Helper()
 	router := routing.New(routes)
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", healthcheck.Handler())
 	mux.Handle("/", router)
 
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	return observability.Middleware(logger)(mux)
+	return observability.Middleware(logger, reg)(mux)
 }
 
 func mustParseURL(t *testing.T, raw string) *url.URL {
@@ -413,5 +418,55 @@ routes:
 		if got := resp.Header.Get("X-Matched-Route"); got != tc.want {
 			t.Errorf("GET %s matched route %q, want %q", tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestGateway_MetricsEndpointExposesTelemetry(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	reg := observability.NewRegistry()
+	target := mustParseURL(t, upstream.URL)
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/api/users", Handler: proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 2 * time.Second})},
+	}
+
+	gw := httptest.NewServer(buildGatewayWithRegistry(t, routes, reg))
+	defer gw.Close()
+
+	metricsGw := httptest.NewServer(reg.Handler())
+	defer metricsGw.Close()
+
+	// 1. Success request
+	resp1, err := http.Get(gw.URL + "/api/users/123")
+	if err != nil {
+		t.Fatalf("GET /api/users/123: %v", err)
+	}
+	resp1.Body.Close()
+
+	// 2. Unmatched request
+	resp2, err := http.Get(gw.URL + "/unmatched-path")
+	if err != nil {
+		t.Fatalf("GET /unmatched-path: %v", err)
+	}
+	resp2.Body.Close()
+
+	// Scrape metrics
+	mResp, err := http.Get(metricsGw.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+
+	bodyBytes, _ := io.ReadAll(mResp.Body)
+	body := string(bodyBytes)
+
+	if !strings.Contains(body, `requests_total{outcome="no_route_match",route="unmatched",upstream="none"} 1`) {
+		t.Errorf("metrics output missing no_route_match sample:\n%s", body)
+	}
+	if !strings.Contains(body, `requests_total{outcome="success",route="/api/users",upstream="`+target.Host+`"} 1`) {
+		t.Errorf("metrics output missing success sample:\n%s", body)
 	}
 }

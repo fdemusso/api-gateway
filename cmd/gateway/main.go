@@ -32,6 +32,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	reg := observability.NewRegistry()
+
 	var routes []routing.Route
 	for _, r := range cfg.Routes {
 		target, err := url.Parse(r.Upstream)
@@ -51,13 +53,41 @@ func main() {
 	mux.Handle("/healthz", healthcheck.Handler())
 	mux.Handle("/", router)
 
-	handler := observability.Middleware(logger)(mux)
+	handler := observability.Middleware(logger, reg)(mux)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", reg.Handler())
 
-	if err := httpserver.Run(ctx, cfg.ListenAddr, handler, cfg.ShutdownDrainTimeout); err != nil {
-		logger.Error("server exited with error", "error", err)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	errCh := make(chan error, 2)
+	go func() {
+		if err := httpserver.Run(ctx, cfg.MetricsAddr, metricsMux, cfg.ShutdownDrainTimeout); err != nil {
+			cancel()
+			errCh <- err
+		} else {
+			errCh <- nil
+		}
+	}()
+	go func() {
+		if err := httpserver.Run(ctx, cfg.ListenAddr, handler, cfg.ShutdownDrainTimeout); err != nil {
+			cancel()
+			errCh <- err
+		} else {
+			errCh <- nil
+		}
+	}()
+
+	err1 := <-errCh
+	err2 := <-errCh
+
+	if err1 != nil {
+		logger.Error("server exited with error", "error", err1)
+		os.Exit(1)
+	}
+	if err2 != nil {
+		logger.Error("server exited with error", "error", err2)
 		os.Exit(1)
 	}
 }

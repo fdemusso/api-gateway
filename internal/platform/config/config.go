@@ -41,6 +41,8 @@ var allowedMethods = map[string]struct{}{
 type Config struct {
 	// ListenAddr is the network address (host:port) the gateway listens on.
 	ListenAddr string
+	// MetricsAddr is the network address (host:port) the management server serves telemetry on.
+	MetricsAddr string
 	// ShutdownDrainTimeout is the duration to allow active connections to finish before shutdown.
 	ShutdownDrainTimeout time.Duration
 	// MaxRequestBodyBytes is the maximum allowed size for request bodies.
@@ -55,6 +57,7 @@ type Config struct {
 // does not decode time.Duration from values like "5s" natively.
 type rawConfig struct {
 	ListenAddr             string  `yaml:"listen_addr"`
+	MetricsAddr            string  `yaml:"metrics_addr"`
 	ShutdownDrainTimeout   string  `yaml:"shutdown_drain_timeout"`
 	MaxRequestBodyBytes    int64   `yaml:"max_request_body_bytes"`
 	UpstreamRequestTimeout string  `yaml:"upstream_request_timeout"`
@@ -63,6 +66,7 @@ type rawConfig struct {
 
 const (
 	defaultListenAddr             = ":8080"
+	defaultMetricsAddr            = ":9090"
 	defaultShutdownDrainTimeout   = 5 * time.Second
 	defaultMaxRequestBodyBytes    = 1048576
 	defaultUpstreamRequestTimeout = 15 * time.Second
@@ -83,6 +87,7 @@ func Load(path string) (Config, error) {
 
 	cfg := Config{
 		ListenAddr:          raw.ListenAddr,
+		MetricsAddr:         raw.MetricsAddr,
 		MaxRequestBodyBytes: raw.MaxRequestBodyBytes,
 		Routes:              raw.Routes,
 	}
@@ -119,6 +124,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = defaultListenAddr
 	}
+	if cfg.MetricsAddr == "" {
+		cfg.MetricsAddr = defaultMetricsAddr
+	}
 	if cfg.ShutdownDrainTimeout == 0 {
 		cfg.ShutdownDrainTimeout = defaultShutdownDrainTimeout
 	}
@@ -133,6 +141,9 @@ func applyDefaults(cfg *Config) {
 func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("GATEWAY_LISTEN_ADDR"); v != "" {
 		cfg.ListenAddr = v
+	}
+	if v := os.Getenv("GATEWAY_METRICS_ADDR"); v != "" {
+		cfg.MetricsAddr = v
 	}
 	if v := os.Getenv("GATEWAY_SHUTDOWN_DRAIN_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)

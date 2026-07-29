@@ -1,4 +1,5 @@
 listen_addr: ":8080"
+metrics_addr: ":9090"
 shutdown_drain_timeout: "5s"
 max_request_body_bytes: 1048576
 upstream_request_timeout: "15s"

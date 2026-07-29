@@ -35,6 +35,9 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.ListenAddr != defaultListenAddr {
 		t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, defaultListenAddr)
 	}
+	if cfg.MetricsAddr != defaultMetricsAddr {
+		t.Errorf("MetricsAddr = %q, want %q", cfg.MetricsAddr, defaultMetricsAddr)
+	}
 	if cfg.ShutdownDrainTimeout != defaultShutdownDrainTimeout {
 		t.Errorf("ShutdownDrainTimeout = %v, want %v", cfg.ShutdownDrainTimeout, defaultShutdownDrainTimeout)
 	}
@@ -73,6 +76,7 @@ routes:
 func TestLoad_EnvOverridesWinOverFile(t *testing.T) {
 	path := writeTempConfig(t, `
 listen_addr: ":9090"
+metrics_addr: ":9091"
 routes:
   - name: "root"
     method: "GET"
@@ -81,6 +85,7 @@ routes:
 `)
 
 	t.Setenv("GATEWAY_LISTEN_ADDR", ":7070")
+	t.Setenv("GATEWAY_METRICS_ADDR", ":9099")
 	t.Setenv("GATEWAY_UPSTREAM_REQUEST_TIMEOUT", "30s")
 
 	cfg, err := Load(path)
@@ -89,6 +94,9 @@ routes:
 	}
 	if cfg.ListenAddr != ":7070" {
 		t.Errorf("ListenAddr = %q, want :7070 (env override)", cfg.ListenAddr)
+	}
+	if cfg.MetricsAddr != ":9099" {
+		t.Errorf("MetricsAddr = %q, want :9099 (env override)", cfg.MetricsAddr)
 	}
 	if cfg.UpstreamRequestTimeout != 30*time.Second {
 		t.Errorf("UpstreamRequestTimeout = %v, want 30s (env override)", cfg.UpstreamRequestTimeout)

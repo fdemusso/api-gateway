@@ -22,6 +22,10 @@ type Route struct {
 	Handler http.Handler
 }
 
+type routeRecorder interface {
+	RecordRoute(prefix string)
+}
+
 // New returns an http.Handler that matches (exact Method + segment-aware
 // PathPrefix), with longest-PathPrefix precedence; the first match after
 // sorting delegates to Handler. No match writes a 404 envelope.
@@ -42,6 +46,9 @@ func New(routes []Route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, route := range sorted {
 			if r.Method == route.Method && prefixMatches(route.PathPrefix, route.prefixSlash, r.URL.Path) {
+				if rec, ok := w.(routeRecorder); ok {
+					rec.RecordRoute(route.PathPrefix)
+				}
 				route.Handler.ServeHTTP(w, r)
 				return
 			}

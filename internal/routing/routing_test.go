@@ -154,3 +154,29 @@ func TestNew_404BodyCarriesRequestID(t *testing.T) {
 		t.Errorf("request_id = %q, want req-404", body.RequestID)
 	}
 }
+
+type testRouteRecorder struct {
+	httptest.ResponseRecorder
+	recorded string
+}
+
+func (r *testRouteRecorder) RecordRoute(prefix string) {
+	r.recorded = prefix
+}
+
+func TestNew_CallsRouteRecorder(t *testing.T) {
+	routes := []Route{
+		{Method: http.MethodGet, PathPrefix: "/api/v1", Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})},
+	}
+	h := New(routes)
+
+	rec := &testRouteRecorder{ResponseRecorder: *httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/users", nil)
+	h.ServeHTTP(rec, req)
+
+	if rec.recorded != "/api/v1" {
+		t.Errorf("recorded route = %q, want /api/v1", rec.recorded)
+	}
+}
