@@ -7,7 +7,10 @@ import "context"
 
 type ctxKey int
 
-const requestIDKey ctxKey = iota
+const (
+	requestIDKey ctxKey = iota
+	outcomeKey
+)
 
 // WithRequestID returns a copy of ctx carrying id.
 func WithRequestID(ctx context.Context, id string) context.Context {
@@ -18,4 +21,15 @@ func WithRequestID(ctx context.Context, id string) context.Context {
 func RequestID(ctx context.Context) string {
 	id, _ := ctx.Value(requestIDKey).(string)
 	return id
+}
+
+// WithOutcome returns a copy of ctx carrying the outcome override.
+func WithOutcome(ctx context.Context, outcome string) context.Context {
+	return context.WithValue(ctx, outcomeKey, outcome)
+}
+
+// Outcome returns the outcome stored in ctx, or "" if absent.
+func Outcome(ctx context.Context) string {
+	outcome, _ := ctx.Value(outcomeKey).(string)
+	return outcome
 }

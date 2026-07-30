@@ -9,6 +9,8 @@ api_keys:
 rate_limit:
   capacity: 100
   refill_rate_per_sec: 10
+  redis_addr: "localhost:6379"
+  redis_timeout_ms: 200
 routes:
   - name: "api-root"
     method: "GET"

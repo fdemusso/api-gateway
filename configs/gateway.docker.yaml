@@ -1,0 +1,18 @@
+listen_addr: ":8080"
+metrics_addr: ":9090"
+shutdown_drain_timeout: "5s"
+max_request_body_bytes: 1048576
+upstream_request_timeout: "15s"
+api_keys:
+  - "dev-key-12345"
+  - "dev-key-67890"
+rate_limit:
+  capacity: 1000000
+  refill_rate_per_sec: 1000000
+  redis_addr: "redis:6379"
+  redis_timeout_ms: 200
+routes:
+  - name: "mock-api"
+    method: "GET"
+    path_prefix: "/api"
+    upstream: "http://mockupstream:9000"

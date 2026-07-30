@@ -2,12 +2,15 @@ package observability
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/flaviodemusso/api-gateway/internal/shared/ctxkeys"
 )
 
 func newTestLogger(buf *bytes.Buffer) *slog.Logger {
@@ -110,6 +113,7 @@ func TestMiddleware_LogLineContainsAllFieldsAndRecordsMetrics(t *testing.T) {
 
 func TestClassifyOutcome(t *testing.T) {
 	tests := []struct {
+		ctx           context.Context
 		name          string
 		status        int
 		routeRecorded string
@@ -119,6 +123,7 @@ func TestClassifyOutcome(t *testing.T) {
 		wantUpstream  string
 	}{
 		{
+			ctx:           context.Background(),
 			name:          "unauthorized",
 			status:        http.StatusUnauthorized,
 			routeRecorded: "/api",
@@ -128,6 +133,7 @@ func TestClassifyOutcome(t *testing.T) {
 			wantUpstream:  "none",
 		},
 		{
+			ctx:           context.Background(),
 			name:          "rate_limited",
 			status:        http.StatusTooManyRequests,
 			routeRecorded: "/api",
@@ -137,6 +143,7 @@ func TestClassifyOutcome(t *testing.T) {
 			wantUpstream:  "none",
 		},
 		{
+			ctx:           context.Background(),
 			name:          "no_route_match",
 			status:        http.StatusNotFound,
 			routeRecorded: "",
@@ -146,6 +153,7 @@ func TestClassifyOutcome(t *testing.T) {
 			wantUpstream:  "none",
 		},
 		{
+			ctx:           context.Background(),
 			name:          "404 with matched route treated as success",
 			status:        http.StatusNotFound,
 			routeRecorded: "/api",
@@ -155,6 +163,7 @@ func TestClassifyOutcome(t *testing.T) {
 			wantUpstream:  "backend:8080",
 		},
 		{
+			ctx:           context.Background(),
 			name:          "request_body_too_large",
 			status:        http.StatusRequestEntityTooLarge,
 			routeRecorded: "",
@@ -164,6 +173,7 @@ func TestClassifyOutcome(t *testing.T) {
 			wantUpstream:  "none",
 		},
 		{
+			ctx:           context.Background(),
 			name:          "upstream_unreachable",
 			status:        http.StatusBadGateway,
 			routeRecorded: "/api",
@@ -173,6 +183,7 @@ func TestClassifyOutcome(t *testing.T) {
 			wantUpstream:  "backend:8080",
 		},
 		{
+			ctx:           context.Background(),
 			name:          "upstream_timeout",
 			status:        http.StatusGatewayTimeout,
 			routeRecorded: "/api",
@@ -182,6 +193,7 @@ func TestClassifyOutcome(t *testing.T) {
 			wantUpstream:  "backend:8080",
 		},
 		{
+			ctx:           context.Background(),
 			name:          "success default",
 			status:        http.StatusOK,
 			routeRecorded: "/api/users",
@@ -190,11 +202,21 @@ func TestClassifyOutcome(t *testing.T) {
 			wantRoute:     "/api/users",
 			wantUpstream:  "user-svc:8080",
 		},
+		{
+			ctx:           ctxkeys.WithOutcome(context.Background(), "rate_limit_backend_unavailable"),
+			name:          "context outcome override",
+			status:        http.StatusOK,
+			routeRecorded: "/api",
+			upRecorded:    "backend:8080",
+			wantOutcome:   "rate_limit_backend_unavailable",
+			wantRoute:     "/api",
+			wantUpstream:  "backend:8080",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			outcome, rLabel, uLabel := classifyOutcome(tt.status, tt.routeRecorded, tt.upRecorded)
+			outcome, rLabel, uLabel := classifyOutcome(tt.ctx, tt.status, tt.routeRecorded, tt.upRecorded)
 			if outcome != tt.wantOutcome {
 				t.Errorf("outcome = %q, want %q", outcome, tt.wantOutcome)
 			}

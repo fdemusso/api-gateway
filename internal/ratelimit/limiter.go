@@ -1,79 +1,124 @@
 package ratelimit
 
 import (
-	"math"
+	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/flaviodemusso/api-gateway/internal/shared/ctxkeys"
 	"github.com/flaviodemusso/api-gateway/internal/shared/httpx"
+	"github.com/redis/go-redis/v9"
 )
 
-// Config holds capacity and refill rate for the token bucket rate limiter.
+const tokenBucketLua = `
+local key = KEYS[1]
+local capacity = tonumber(ARGV[1])
+local refill_rate = tonumber(ARGV[2])
+local buffer_seconds = tonumber(ARGV[3])
+
+local time = redis.call('TIME')
+local now = tonumber(time[1]) + (tonumber(time[2]) / 1000000)
+
+local data = redis.call('HMGET', key, 'tokens', 'last_refill')
+local tokens = tonumber(data[1])
+local last_refill = tonumber(data[2])
+
+if not tokens or not last_refill then
+    tokens = capacity
+    last_refill = now
+else
+    local elapsed = now - last_refill
+    if elapsed > 0 then
+        tokens = math.min(capacity, tokens + (elapsed * refill_rate))
+        last_refill = now
+    end
+end
+
+local allowed = 0
+local retry_after = 0
+
+if tokens >= 1.0 then
+    tokens = tokens - 1.0
+    allowed = 1
+else
+    allowed = 0
+    local needed = 1.0 - tokens
+    retry_after = math.ceil(needed / refill_rate)
+    if retry_after < 1 then
+        retry_after = 1
+    end
+end
+
+redis.call('HMSET', key, 'tokens', tokens, 'last_refill', last_refill)
+local ttl = math.ceil(capacity / refill_rate) + buffer_seconds
+redis.call('EXPIRE', key, ttl)
+
+return {allowed, retry_after}
+`
+
+// RedisCmdable abstracts the minimal Redis client methods required for Lua script execution.
+type RedisCmdable interface {
+	redis.Scripter
+}
+
+// Config holds capacity, refill rate, and Redis operation timeout for the rate limiter.
 type Config struct {
 	Capacity         float64
 	RefillRatePerSec float64
+	Timeout          time.Duration
 }
 
-type bucket struct {
-	tokens     float64
-	lastRefill time.Time
-}
-
-// Limiter manages per-API-key token buckets concurrently.
+// Limiter manages per-API-key distributed token buckets in Redis using atomic Lua scripts.
 type Limiter struct {
-	mu               sync.Mutex
-	capacity         float64
-	refillRatePerSec float64
-	nowFn            func() time.Time
-	buckets          map[string]*bucket
+	client RedisCmdable
+	script *redis.Script
+	cfg    Config
+	logger *slog.Logger
 }
 
-// New constructs a Limiter with the provided Config.
-func New(cfg Config) *Limiter {
+// New constructs a Redis-backed Limiter with the provided Config and logger.
+func New(client RedisCmdable, cfg Config, logger *slog.Logger) *Limiter {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Limiter{
-		capacity:         cfg.Capacity,
-		refillRatePerSec: cfg.RefillRatePerSec,
-		nowFn:            time.Now,
-		buckets:          make(map[string]*bucket),
+		client: client,
+		script: redis.NewScript(tokenBucketLua),
+		cfg:    cfg,
+		logger: logger,
 	}
 }
 
 // Allow checks if apiKey is permitted to make a request and consumes 1 token if allowed.
-// Returns (true, 0) if allowed, or (false, retryAfterDuration) if rate-limited.
-func (l *Limiter) Allow(apiKey string) (bool, time.Duration) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// Returns (true, 0, nil) if allowed, (false, retryAfter, nil) if rate-limited,
+// or (true, 0, err) on Redis failure to fail open.
+func (l *Limiter) Allow(ctx context.Context, apiKey string) (bool, time.Duration, error) {
+	evalCtx, cancel := context.WithTimeout(ctx, l.cfg.Timeout)
+	defer cancel()
 
-	now := l.nowFn()
-	b, exists := l.buckets[apiKey]
-	if !exists {
-		b = &bucket{
-			tokens:     l.capacity,
-			lastRefill: now,
-		}
-		l.buckets[apiKey] = b
-	} else {
-		elapsed := now.Sub(b.lastRefill).Seconds()
-		if elapsed > 0 {
-			b.tokens = math.Min(l.capacity, b.tokens+elapsed*l.refillRatePerSec)
-			b.lastRefill = now
-		}
+	redisKey := "ratelimit:" + apiKey
+	bufferSeconds := 60
+
+	res, err := l.script.Run(evalCtx, l.client, []string{redisKey}, l.cfg.Capacity, l.cfg.RefillRatePerSec, bufferSeconds).Result()
+	if err != nil {
+		// Do NOT log raw API key to prevent secret leakage in logs.
+		l.logger.Error("redis rate limit backend error, failing open", "error", err)
+		return true, 0, err
 	}
 
-	if b.tokens >= 1.0 {
-		b.tokens -= 1.0
-		return true, 0
+	arr, ok := res.([]interface{})
+	if !ok || len(arr) < 2 {
+		l.logger.Error("unexpected lua result from redis, failing open", "result", res)
+		return true, 0, fmt.Errorf("invalid lua response: %v", res)
 	}
 
-	needed := 1.0 - b.tokens
-	retrySecs := math.Ceil(needed / l.refillRatePerSec)
-	if retrySecs < 1.0 {
-		retrySecs = 1.0
-	}
-	return false, time.Duration(retrySecs) * time.Second
+	allowed := arr[0].(int64) == 1
+	retryAfterSecs := arr[1].(int64)
+
+	return allowed, time.Duration(retryAfterSecs) * time.Second, nil
 }
 
 // Middleware returns an HTTP middleware enforcing rate limits per X-API-Key.
@@ -86,8 +131,20 @@ func Middleware(l *Limiter) func(http.Handler) http.Handler {
 				return
 			}
 
-			allowed, retryAfter := l.Allow(apiKey)
+			allowed, retryAfter, err := l.Allow(r.Context(), apiKey)
+			if err != nil {
+				// Fail-open: pass request upstream; do NOT set Retry-After header.
+				// Mark outcome in context so observability logs and metrics record "rate_limit_backend_unavailable".
+				ctx := ctxkeys.WithOutcome(r.Context(), "rate_limit_backend_unavailable")
+				if cr, ok := w.(interface{ RecordContext(context.Context) }); ok {
+					cr.RecordContext(ctx)
+				}
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+
 			if !allowed {
+				// Set Retry-After header ONLY on rate limited (429) requests.
 				retryAfterSecs := int(retryAfter.Seconds())
 				if retryAfterSecs < 1 {
 					retryAfterSecs = 1

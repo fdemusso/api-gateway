@@ -53,6 +53,12 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.RateLimit.RefillRatePerSec != 10 {
 		t.Errorf("RateLimit.RefillRatePerSec = %v, want 10", cfg.RateLimit.RefillRatePerSec)
 	}
+	if cfg.RateLimit.RedisAddr != "localhost:6379" {
+		t.Errorf("RateLimit.RedisAddr = %q, want localhost:6379", cfg.RateLimit.RedisAddr)
+	}
+	if cfg.RateLimit.RedisTimeout != 200*time.Millisecond {
+		t.Errorf("RateLimit.RedisTimeout = %v, want 200ms", cfg.RateLimit.RedisTimeout)
+	}
 }
 
 func TestLoad_DurationParsing(t *testing.T) {
@@ -95,6 +101,8 @@ routes:
 	t.Setenv("GATEWAY_UPSTREAM_REQUEST_TIMEOUT", "30s")
 	t.Setenv("GATEWAY_RATE_LIMIT_CAPACITY", "50")
 	t.Setenv("GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SEC", "5")
+	t.Setenv("GATEWAY_REDIS_ADDR", "redis-host:6380")
+	t.Setenv("GATEWAY_REDIS_TIMEOUT_MS", "500")
 
 	cfg, err := Load(path)
 	if err != nil {
@@ -114,6 +122,12 @@ routes:
 	}
 	if cfg.RateLimit.RefillRatePerSec != 5 {
 		t.Errorf("RateLimit.RefillRatePerSec = %v, want 5 (env override)", cfg.RateLimit.RefillRatePerSec)
+	}
+	if cfg.RateLimit.RedisAddr != "redis-host:6380" {
+		t.Errorf("RateLimit.RedisAddr = %q, want redis-host:6380", cfg.RateLimit.RedisAddr)
+	}
+	if cfg.RateLimit.RedisTimeout != 500*time.Millisecond {
+		t.Errorf("RateLimit.RedisTimeout = %v, want 500ms", cfg.RateLimit.RedisTimeout)
 	}
 }
 

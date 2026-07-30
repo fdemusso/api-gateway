@@ -17,6 +17,7 @@ import (
 	"github.com/flaviodemusso/api-gateway/internal/platform/config"
 	"github.com/flaviodemusso/api-gateway/internal/platform/httpserver"
 	"github.com/flaviodemusso/api-gateway/internal/platform/logging"
+	"github.com/flaviodemusso/api-gateway/internal/platform/redis"
 	"github.com/flaviodemusso/api-gateway/internal/proxy"
 	"github.com/flaviodemusso/api-gateway/internal/ratelimit"
 	"github.com/flaviodemusso/api-gateway/internal/routing"
@@ -34,11 +35,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	redisClient := redis.NewClient(redis.Config{
+		Addr:    cfg.RateLimit.RedisAddr,
+		Timeout: cfg.RateLimit.RedisTimeout,
+	})
+	defer redisClient.Close()
+
 	reg := observability.NewRegistry()
-	rateLimiter := ratelimit.New(ratelimit.Config{
+	rateLimiter := ratelimit.New(redisClient, ratelimit.Config{
 		Capacity:         cfg.RateLimit.Capacity,
 		RefillRatePerSec: cfg.RateLimit.RefillRatePerSec,
-	})
+		Timeout:          cfg.RateLimit.RedisTimeout,
+	}, logger)
 	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
 	apiKeyMiddleware := apikeys.Middleware(cfg.APIKeys)
 

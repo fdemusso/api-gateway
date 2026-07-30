@@ -36,6 +36,15 @@ func TestMetrics_ObserveAndExpose(t *testing.T) {
 		"# TYPE request_duration_seconds_total counter",
 		`request_duration_seconds_total{outcome="no_route_match",route="unmatched",upstream="none"} 0.001`,
 		`request_duration_seconds_total{outcome="success",route="/api/v1/users",upstream="backend:8080"} 0.2`,
+		"# HELP request_duration_seconds Request duration histogram in seconds.",
+		"# TYPE request_duration_seconds histogram",
+		`request_duration_seconds_bucket{outcome="no_route_match",route="unmatched",upstream="none",le="0.001"} 1`,
+		`request_duration_seconds_bucket{outcome="no_route_match",route="unmatched",upstream="none",le="+Inf"} 1`,
+		`request_duration_seconds_count{outcome="no_route_match",route="unmatched",upstream="none"} 1`,
+		`request_duration_seconds_bucket{outcome="success",route="/api/v1/users",upstream="backend:8080",le="0.05"} 1`,
+		`request_duration_seconds_bucket{outcome="success",route="/api/v1/users",upstream="backend:8080",le="0.25"} 2`,
+		`request_duration_seconds_bucket{outcome="success",route="/api/v1/users",upstream="backend:8080",le="+Inf"} 2`,
+		`request_duration_seconds_count{outcome="success",route="/api/v1/users",upstream="backend:8080"} 2`,
 	}
 
 	for _, line := range expectedLines {

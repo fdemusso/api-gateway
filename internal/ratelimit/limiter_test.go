@@ -1,108 +1,188 @@
 package ratelimit
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/flaviodemusso/api-gateway/internal/shared/ctxkeys"
+	"github.com/redis/go-redis/v9"
 )
 
+func newTestLimiter(t *testing.T, mr *miniredis.Miniredis, cfg Config) *Limiter {
+	t.Helper()
+	rClient := redis.NewClient(&redis.Options{
+		Addr: mr.Addr(),
+	})
+	t.Cleanup(func() {
+		rClient.Close()
+	})
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	return New(rClient, cfg, logger)
+}
+
 func TestLimiter_Allow(t *testing.T) {
-	fakeTime := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	limiter := New(Config{
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	defer mr.Close()
+
+	ctx := context.Background()
+	limiter := newTestLimiter(t, mr, Config{
 		Capacity:         2.0,
 		RefillRatePerSec: 1.0,
+		Timeout:          200 * time.Millisecond,
 	})
-	limiter.nowFn = func() time.Time {
-		return fakeTime
-	}
 
 	// First request: consume 1 of 2 tokens
-	allowed, retryAfter := limiter.Allow("key1")
+	allowed, retryAfter, err := limiter.Allow(ctx, "key1")
+	if err != nil {
+		t.Fatalf("first request err: %v", err)
+	}
 	if !allowed || retryAfter != 0 {
 		t.Fatalf("first request: got allowed=%v retryAfter=%v, want true, 0", allowed, retryAfter)
 	}
 
 	// Second request: consume remaining 1 token
-	allowed, retryAfter = limiter.Allow("key1")
+	allowed, retryAfter, err = limiter.Allow(ctx, "key1")
+	if err != nil {
+		t.Fatalf("second request err: %v", err)
+	}
 	if !allowed || retryAfter != 0 {
 		t.Fatalf("second request: got allowed=%v retryAfter=%v, want true, 0", allowed, retryAfter)
 	}
 
 	// Third request: depleted, retry after 1s needed for 1 token
-	allowed, retryAfter = limiter.Allow("key1")
+	allowed, retryAfter, err = limiter.Allow(ctx, "key1")
+	if err != nil {
+		t.Fatalf("third request err: %v", err)
+	}
 	if allowed || retryAfter != 1*time.Second {
 		t.Fatalf("third request: got allowed=%v retryAfter=%v, want false, 1s", allowed, retryAfter)
 	}
 
-	// Advance time by 0.5s (0.5 tokens refilled, total 0.5 < 1)
-	fakeTime = fakeTime.Add(500 * time.Millisecond)
-	allowed, retryAfter = limiter.Allow("key1")
-	if allowed || retryAfter != 1*time.Second {
-		t.Fatalf("after 0.5s: got allowed=%v retryAfter=%v, want false, 1s", allowed, retryAfter)
-	}
+	// Wait 1.1s for real system time (redis.call('TIME')) to advance
+	time.Sleep(1100 * time.Millisecond)
 
-	// Advance time by another 0.6s (total 1.1s elapsed since depletion, refilled 1.1 tokens -> capped at 2.0? No, last refill was 0.5s ago, so total tokens = 0.5 + 0.6 = 1.1 tokens)
-	fakeTime = fakeTime.Add(600 * time.Millisecond)
-	allowed, retryAfter = limiter.Allow("key1")
+	allowed, retryAfter, err = limiter.Allow(ctx, "key1")
+	if err != nil {
+		t.Fatalf("after refill err: %v", err)
+	}
 	if !allowed || retryAfter != 0 {
 		t.Fatalf("after refill: got allowed=%v retryAfter=%v, want true, 0", allowed, retryAfter)
 	}
 }
 
 func TestLimiter_MultipleKeys(t *testing.T) {
-	limiter := New(Config{
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	defer mr.Close()
+
+	ctx := context.Background()
+	limiter := newTestLimiter(t, mr, Config{
 		Capacity:         1.0,
 		RefillRatePerSec: 1.0,
+		Timeout:          200 * time.Millisecond,
 	})
 
-	allowed1, _ := limiter.Allow("key1")
-	if !allowed1 {
-		t.Errorf("key1 first request allowed = false, want true")
+	allowed1, _, err := limiter.Allow(ctx, "key1")
+	if err != nil || !allowed1 {
+		t.Errorf("key1 first request allowed = %v, err = %v, want true, nil", allowed1, err)
 	}
 
-	allowed2, _ := limiter.Allow("key2")
-	if !allowed2 {
-		t.Errorf("key2 first request allowed = false, want true")
+	allowed2, _, err := limiter.Allow(ctx, "key2")
+	if err != nil || !allowed2 {
+		t.Errorf("key2 first request allowed = %v, err = %v, want true, nil", allowed2, err)
 	}
 
-	allowed1Again, _ := limiter.Allow("key1")
-	if allowed1Again {
-		t.Errorf("key1 second request allowed = true, want false")
+	allowed1Again, _, err := limiter.Allow(ctx, "key1")
+	if err != nil || allowed1Again {
+		t.Errorf("key1 second request allowed = %v, err = %v, want false, nil", allowed1Again, err)
 	}
 }
 
 func TestLimiter_Concurrency(t *testing.T) {
-	limiter := New(Config{
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	defer mr.Close()
+
+	ctx := context.Background()
+	limiter := newTestLimiter(t, mr, Config{
 		Capacity:         100.0,
 		RefillRatePerSec: 10.0,
+		Timeout:          500 * time.Millisecond,
 	})
 
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
 		wg.Add(1)
-		go func(id int) {
+		go func() {
 			defer wg.Done()
-			key := "key-concurrent"
-			limiter.Allow(key)
-		}(i)
+			_, _, _ = limiter.Allow(ctx, "key-concurrent")
+		}()
 	}
 	wg.Wait()
 }
 
+func TestLimiter_FailOpen(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	addr := mr.Addr()
+	// Close immediately to simulate Redis outage
+	mr.Close()
+
+	ctx := context.Background()
+	rClient := redis.NewClient(&redis.Options{
+		Addr:        addr,
+		DialTimeout: 50 * time.Millisecond,
+	})
+	defer rClient.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	limiter := New(rClient, Config{
+		Capacity:         1.0,
+		RefillRatePerSec: 1.0,
+		Timeout:          50 * time.Millisecond,
+	}, logger)
+
+	allowed, retryAfter, err := limiter.Allow(ctx, "key-fail-open")
+	if err == nil {
+		t.Fatalf("expected error on closed Redis, got nil")
+	}
+	if !allowed {
+		t.Errorf("allowed = false on Redis outage, want true (fail open)")
+	}
+	if retryAfter != 0 {
+		t.Errorf("retryAfter = %v on fail open, want 0", retryAfter)
+	}
+}
+
 func TestMiddleware(t *testing.T) {
-	fakeTime := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	limiter := New(Config{
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	defer mr.Close()
+
+	limiter := newTestLimiter(t, mr, Config{
 		Capacity:         1.0,
 		RefillRatePerSec: 0.5,
+		Timeout:          200 * time.Millisecond,
 	})
-	limiter.nowFn = func() time.Time {
-		return fakeTime
-	}
 
 	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -158,5 +238,60 @@ func TestMiddleware(t *testing.T) {
 	}
 	if errResp.RequestID != "req-456" {
 		t.Errorf("request_id = %q, want %q", errResp.RequestID, "req-456")
+	}
+}
+
+type fakeRecorder struct {
+	http.ResponseWriter
+	recordedContext context.Context
+}
+
+func (f *fakeRecorder) RecordContext(ctx context.Context) {
+	f.recordedContext = ctx
+}
+
+func TestMiddleware_FailOpen_RecordsContextOutcome(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	addr := mr.Addr()
+	mr.Close() // Simulate Redis outage
+
+	rClient := redis.NewClient(&redis.Options{
+		Addr:        addr,
+		DialTimeout: 50 * time.Millisecond,
+	})
+	defer rClient.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	limiter := New(rClient, Config{
+		Capacity:         1.0,
+		RefillRatePerSec: 1.0,
+		Timeout:          50 * time.Millisecond,
+	}, logger)
+
+	var downstreamCtx context.Context
+	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downstreamCtx = r.Context()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mw := Middleware(limiter)(nextHandler)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req.Header.Set("X-API-Key", "test-key")
+	rec := &fakeRecorder{ResponseWriter: httptest.NewRecorder()}
+
+	mw.ServeHTTP(rec, req)
+
+	if outcome := ctxkeys.Outcome(downstreamCtx); outcome != "rate_limit_backend_unavailable" {
+		t.Errorf("downstream context outcome = %q, want rate_limit_backend_unavailable", outcome)
+	}
+	if outcome := ctxkeys.Outcome(rec.recordedContext); outcome != "rate_limit_backend_unavailable" {
+		t.Errorf("recorded context outcome = %q, want rate_limit_backend_unavailable", outcome)
+	}
+	if rec.Header().Get("Retry-After") != "" {
+		t.Errorf("Retry-After header should NOT be set on fail-open response")
 	}
 }

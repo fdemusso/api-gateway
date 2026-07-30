@@ -1,29 +1,38 @@
 # macOS system files
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
 
-# Local configuration overrides (configs/gateway.yaml is untracked)
+# Local configuration overrides (keep example and docker configs tracked)
 configs/gateway.yaml
+*.env
+*.env.local
 
 # Go build binaries & outputs
-bin/
 /gateway
+/mockupstream
+bin/
 *.out
 *.test
 *.prof
+*.exe
+*.dll
+*.so
+*.dylib
 
 # Test coverage reports
 coverage.out
 coverage.html
 
-# Local IDEs configuration
+# IDEs and Editors
 .idea/
 .vscode/
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
+*.swp
+*.swo
+*~
+.clang-format
 
-# graphify outputs
+# Graphify / AI tool outputs
 graphify-out/
-
+.antigravity/

@@ -37,10 +37,12 @@ var allowedMethods = map[string]struct{}{
 	http.MethodOptions: {},
 }
 
-// RateLimitConfig holds token bucket rate limiting parameters.
+// RateLimitConfig holds token bucket rate limiter configuration.
 type RateLimitConfig struct {
-	Capacity         float64 `yaml:"capacity"`
-	RefillRatePerSec float64 `yaml:"refill_rate_per_sec"`
+	Capacity         float64       `yaml:"capacity"`
+	RefillRatePerSec float64       `yaml:"refill_rate_per_sec"`
+	RedisAddr        string        `yaml:"redis_addr"`
+	RedisTimeout     time.Duration `yaml:"redis_timeout_ms"`
 }
 
 // Config is the fully parsed, typed gateway configuration.
@@ -63,17 +65,24 @@ type Config struct {
 	Routes []Route
 }
 
+type rawRateLimitConfig struct {
+	Capacity         float64 `yaml:"capacity"`
+	RefillRatePerSec float64 `yaml:"refill_rate_per_sec"`
+	RedisAddr        string  `yaml:"redis_addr"`
+	RedisTimeoutMS   int     `yaml:"redis_timeout_ms"`
+}
+
 // rawConfig mirrors Config but keeps durations as strings, since yaml.v3
 // does not decode time.Duration from values like "5s" natively.
 type rawConfig struct {
-	ListenAddr             string          `yaml:"listen_addr"`
-	MetricsAddr            string          `yaml:"metrics_addr"`
-	ShutdownDrainTimeout   string          `yaml:"shutdown_drain_timeout"`
-	MaxRequestBodyBytes    int64           `yaml:"max_request_body_bytes"`
-	UpstreamRequestTimeout string          `yaml:"upstream_request_timeout"`
-	APIKeys                []string        `yaml:"api_keys"`
-	RateLimit              RateLimitConfig `yaml:"rate_limit"`
-	Routes                 []Route         `yaml:"routes"`
+	ListenAddr             string             `yaml:"listen_addr"`
+	MetricsAddr            string             `yaml:"metrics_addr"`
+	ShutdownDrainTimeout   string             `yaml:"shutdown_drain_timeout"`
+	MaxRequestBodyBytes    int64              `yaml:"max_request_body_bytes"`
+	UpstreamRequestTimeout string             `yaml:"upstream_request_timeout"`
+	APIKeys                []string           `yaml:"api_keys"`
+	RateLimit              rawRateLimitConfig `yaml:"rate_limit"`
+	Routes                 []Route            `yaml:"routes"`
 }
 
 const (
@@ -102,8 +111,16 @@ func Load(path string) (Config, error) {
 		MetricsAddr:         raw.MetricsAddr,
 		MaxRequestBodyBytes: raw.MaxRequestBodyBytes,
 		APIKeys:             raw.APIKeys,
-		RateLimit:           raw.RateLimit,
-		Routes:              raw.Routes,
+		RateLimit: RateLimitConfig{
+			Capacity:         raw.RateLimit.Capacity,
+			RefillRatePerSec: raw.RateLimit.RefillRatePerSec,
+			RedisAddr:        raw.RateLimit.RedisAddr,
+		},
+		Routes: raw.Routes,
+	}
+
+	if raw.RateLimit.RedisTimeoutMS > 0 {
+		cfg.RateLimit.RedisTimeout = time.Duration(raw.RateLimit.RedisTimeoutMS) * time.Millisecond
 	}
 
 	if raw.ShutdownDrainTimeout != "" {
@@ -155,6 +172,12 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.RateLimit.RefillRatePerSec == 0 {
 		cfg.RateLimit.RefillRatePerSec = 10
+	}
+	if cfg.RateLimit.RedisAddr == "" {
+		cfg.RateLimit.RedisAddr = "localhost:6379"
+	}
+	if cfg.RateLimit.RedisTimeout == 0 {
+		cfg.RateLimit.RedisTimeout = 200 * time.Millisecond
 	}
 }
 
@@ -208,6 +231,16 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		cfg.RateLimit.RefillRatePerSec = f
 	}
+	if v := os.Getenv("GATEWAY_REDIS_ADDR"); v != "" {
+		cfg.RateLimit.RedisAddr = v
+	}
+	if v := os.Getenv("GATEWAY_REDIS_TIMEOUT_MS"); v != "" {
+		var ms int
+		if _, err := fmt.Sscanf(v, "%d", &ms); err != nil {
+			return fmt.Errorf("config: parse GATEWAY_REDIS_TIMEOUT_MS: %w", err)
+		}
+		cfg.RateLimit.RedisTimeout = time.Duration(ms) * time.Millisecond
+	}
 	return nil
 }
 
@@ -217,6 +250,12 @@ func validate(cfg Config) error {
 	}
 	if cfg.RateLimit.RefillRatePerSec <= 0 {
 		return errors.New("config: rate_limit refill_rate_per_sec must be > 0")
+	}
+	if cfg.RateLimit.RedisAddr == "" {
+		return errors.New("config: rate_limit redis_addr must not be empty")
+	}
+	if cfg.RateLimit.RedisTimeout <= 0 {
+		return errors.New("config: rate_limit redis_timeout_ms must be > 0")
 	}
 	for i, k := range cfg.APIKeys {
 		if strings.TrimSpace(k) == "" {

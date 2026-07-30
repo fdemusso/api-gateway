@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/flaviodemusso/api-gateway/internal/apikeys"
 	"github.com/flaviodemusso/api-gateway/internal/healthcheck"
 	"github.com/flaviodemusso/api-gateway/internal/observability"
@@ -27,6 +28,7 @@ import (
 	"github.com/flaviodemusso/api-gateway/internal/proxy"
 	"github.com/flaviodemusso/api-gateway/internal/ratelimit"
 	"github.com/flaviodemusso/api-gateway/internal/routing"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -474,6 +476,15 @@ func TestGateway_MetricsEndpointExposesTelemetry(t *testing.T) {
 }
 
 func TestGateway_RateLimitingEnforced(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	defer mr.Close()
+
+	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer redisClient.Close()
+
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
@@ -483,10 +494,12 @@ func TestGateway_RateLimitingEnforced(t *testing.T) {
 	reg := observability.NewRegistry()
 	target := mustParseURL(t, upstream.URL)
 
-	rateLimiter := ratelimit.New(ratelimit.Config{
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	rateLimiter := ratelimit.New(redisClient, ratelimit.Config{
 		Capacity:         1.0,
 		RefillRatePerSec: 1.0,
-	})
+		Timeout:          200 * time.Millisecond,
+	}, logger)
 	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
 	apiKeyMiddleware := apikeys.Middleware([]string{"valid-key"})
 
@@ -537,6 +550,81 @@ func TestGateway_RateLimitingEnforced(t *testing.T) {
 	mBody, _ := io.ReadAll(mResp.Body)
 	if !strings.Contains(string(mBody), `outcome="rate_limited"`) {
 		t.Errorf("metrics missing outcome=\"rate_limited\":\n%s", mBody)
+	}
+}
+
+func TestGateway_RateLimiting_FailOpenOnRedisOutage(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	addr := mr.Addr()
+	mr.Close() // Simulate Redis outage
+
+	redisClient := redis.NewClient(&redis.Options{
+		Addr:        addr,
+		DialTimeout: 50 * time.Millisecond,
+	})
+	defer redisClient.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("upstream response"))
+	}))
+	defer upstream.Close()
+
+	reg := observability.NewRegistry()
+	target := mustParseURL(t, upstream.URL)
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	rateLimiter := ratelimit.New(redisClient, ratelimit.Config{
+		Capacity:         1.0,
+		RefillRatePerSec: 1.0,
+		Timeout:          50 * time.Millisecond,
+	}, logger)
+	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
+	apiKeyMiddleware := apikeys.Middleware([]string{"valid-key"})
+
+	proxyHandler := proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 2 * time.Second})
+
+	routes := []routing.Route{
+		{Method: http.MethodGet, PathPrefix: "/api", Handler: apiKeyMiddleware(rateLimitMiddleware(proxyHandler))},
+	}
+
+	gw := httptest.NewServer(buildGatewayWithRegistry(t, routes, reg))
+	defer gw.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, gw.URL+"/api/data", nil)
+	req.Header.Set("X-API-Key", "valid-key")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("req: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200 (fail open)", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") != "" {
+		t.Errorf("Retry-After header should NOT be present on fail open")
+	}
+
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "upstream response" {
+		t.Errorf("body = %q, want upstream response", string(body))
+	}
+
+	// Verify metrics recorded outcome="rate_limit_backend_unavailable"
+	metricsGw := httptest.NewServer(reg.Handler())
+	defer metricsGw.Close()
+	mResp, err := http.Get(metricsGw.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	mBody, _ := io.ReadAll(mResp.Body)
+	if !strings.Contains(string(mBody), `outcome="rate_limit_backend_unavailable"`) {
+		t.Errorf("metrics missing outcome=\"rate_limit_backend_unavailable\":\n%s", mBody)
 	}
 }
 

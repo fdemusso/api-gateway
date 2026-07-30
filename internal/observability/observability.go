@@ -3,6 +3,7 @@
 package observability
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"log/slog"
@@ -20,6 +21,7 @@ type recorder struct {
 	status   int
 	upstream string
 	route    string
+	ctx      context.Context
 }
 
 func (r *recorder) WriteHeader(status int) {
@@ -33,6 +35,17 @@ func (r *recorder) RecordUpstream(host string) {
 
 func (r *recorder) RecordRoute(prefix string) {
 	r.route = prefix
+}
+
+func (r *recorder) RecordContext(ctx context.Context) {
+	r.ctx = ctx
+}
+
+func (r *recorder) Context(fallback context.Context) context.Context {
+	if r.ctx != nil {
+		return r.ctx
+	}
+	return fallback
 }
 
 // Middleware assigns/propagates X-Request-Id, classifies outcomes, emits structured JSON logs,
@@ -53,7 +66,7 @@ func Middleware(logger *slog.Logger, reg *Registry) func(http.Handler) http.Hand
 			next.ServeHTTP(rec, r)
 			latency := time.Since(start)
 
-			outcome, routeLabel, upstreamLabel := classifyOutcome(rec.status, rec.route, rec.upstream)
+			outcome, routeLabel, upstreamLabel := classifyOutcome(rec.Context(r.Context()), rec.status, rec.route, rec.upstream)
 
 			logger.Info("request",
 				"method", r.Method,
@@ -73,7 +86,19 @@ func Middleware(logger *slog.Logger, reg *Registry) func(http.Handler) http.Hand
 	}
 }
 
-func classifyOutcome(status int, routeRecorded, upstreamRecorded string) (outcome, routeLabel, upstreamLabel string) {
+func classifyOutcome(ctx context.Context, status int, routeRecorded, upstreamRecorded string) (outcome, routeLabel, upstreamLabel string) {
+	if override := ctxkeys.Outcome(ctx); override != "" {
+		routeLabel = routeRecorded
+		if routeLabel == "" {
+			routeLabel = "unmatched"
+		}
+		upstreamLabel = upstreamRecorded
+		if upstreamLabel == "" {
+			upstreamLabel = "none"
+		}
+		return override, routeLabel, upstreamLabel
+	}
+
 	routeLabel = routeRecorded
 	if routeLabel == "" {
 		routeLabel = "unmatched"
