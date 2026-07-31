@@ -1,40 +1,59 @@
 package apikeys
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"net/http"
 
 	"github.com/flaviodemusso/api-gateway/internal/shared/ctxkeys"
 	"github.com/flaviodemusso/api-gateway/internal/shared/httpx"
 )
 
-// Middleware returns an http.Handler wrapper enforcing X-API-Key validation against validKeys.
-func Middleware(validKeys []string) func(http.Handler) http.Handler {
+type Client struct {
+	ID            string
+	KeyHashSHA256 string
+	Enabled       bool
+	Tier          string
+}
+
+// Middleware returns an http.Handler wrapper enforcing SHA-256 API key validation against configured clients.
+func Middleware(clients []Client) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			key := r.Header.Get("X-API-Key")
-			if key == "" {
+			rawKey := r.Header.Get("X-API-Key")
+			if rawKey == "" {
 				httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", ctxkeys.RequestID(r.Context()))
 				return
 			}
 
-			var matched int
-			gotBytes := []byte(key)
-			for _, vk := range validKeys {
-				vkBytes := []byte(vk)
-				if len(gotBytes) == len(vkBytes) {
-					matched |= subtle.ConstantTimeCompare(gotBytes, vkBytes)
-				} else {
-					_ = subtle.ConstantTimeCompare(vkBytes, vkBytes)
+			sum := sha256.Sum256([]byte(rawKey))
+			gotHex := hex.EncodeToString(sum[:])
+			gotBytes := []byte(gotHex)
+
+			var matchedClient *Client
+			for i := range clients {
+				c := &clients[i]
+				wantBytes := []byte(c.KeyHashSHA256)
+				if len(gotBytes) == len(wantBytes) {
+					if subtle.ConstantTimeCompare(gotBytes, wantBytes) == 1 {
+						matchedClient = c
+					}
 				}
 			}
 
-			if matched != 1 {
+			if matchedClient == nil || !matchedClient.Enabled {
 				httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "unauthorized", ctxkeys.RequestID(r.Context()))
 				return
 			}
 
-			next.ServeHTTP(w, r)
+			ctx := r.Context()
+			ctx = ctxkeys.WithClientID(ctx, matchedClient.ID)
+			ctx = ctxkeys.WithTier(ctx, matchedClient.Tier)
+			ctx = ctxkeys.WithAuthSubject(ctx, "api_key")
+
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
+

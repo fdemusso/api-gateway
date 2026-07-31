@@ -45,10 +45,18 @@ func main() {
 	rateLimiter := ratelimit.New(redisClient, ratelimit.Config{
 		Capacity:         cfg.RateLimit.Capacity,
 		RefillRatePerSec: cfg.RateLimit.RefillRatePerSec,
-		Timeout:          cfg.RateLimit.RedisTimeout,
 	}, logger)
 	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
-	apiKeyMiddleware := apikeys.Middleware(cfg.APIKeys)
+	apiClients := make([]apikeys.Client, 0, len(cfg.Clients))
+	for _, c := range cfg.Clients {
+		apiClients = append(apiClients, apikeys.Client{
+			ID:            c.ClientID,
+			KeyHashSHA256: c.KeyHashSHA256,
+			Enabled:       c.Enabled,
+			Tier:          c.Tier,
+		})
+	}
+	apiKeyMiddleware := apikeys.Middleware(apiClients)
 
 	var routes []routing.Route
 	for _, r := range cfg.Routes {
@@ -61,10 +69,14 @@ func main() {
 			MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			UpstreamTimeout:     cfg.UpstreamRequestTimeout,
 		})
+		handler := rateLimitMiddleware(h)
+		if r.AuthRequired {
+			handler = apiKeyMiddleware(handler)
+		}
 		routes = append(routes, routing.Route{
 			Method:     r.Method,
 			PathPrefix: r.PathPrefix,
-			Handler:    apiKeyMiddleware(rateLimitMiddleware(h)),
+			Handler:    handler,
 		})
 	}
 	router := routing.New(routes)

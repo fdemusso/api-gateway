@@ -2,6 +2,8 @@ package benchmarks
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"log/slog"
 	"net/http"
@@ -80,7 +82,13 @@ func setupBenchmarkGateway(b *testing.B) http.Handler {
 	}, nil)
 
 	rateLimitMiddleware := ratelimit.Middleware(limiter)
-	apiKeyMiddleware := apikeys.Middleware([]string{"dev-key-12345"})
+	sum1 := sha256.Sum256([]byte("dev-key-12345"))
+	sum2 := sha256.Sum256([]byte("dev-key-67890"))
+	clients := []apikeys.Client{
+		{ID: "client-1", KeyHashSHA256: hex.EncodeToString(sum1[:]), Enabled: true, Tier: "standard"},
+		{ID: "client-2", KeyHashSHA256: hex.EncodeToString(sum2[:]), Enabled: true, Tier: "standard"},
+	}
+	apiKeyMiddleware := apikeys.Middleware(clients)
 
 	routes := []routing.Route{
 		{
@@ -155,7 +163,13 @@ func BenchmarkRoutingMatch(b *testing.B) {
 // BenchmarkAPIKeyAuth measures constant-time API key validation overhead.
 func BenchmarkAPIKeyAuth(b *testing.B) {
 	dummyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
-	mw := apikeys.Middleware([]string{"dev-key-12345", "dev-key-67890"})
+	sum1 := sha256.Sum256([]byte("dev-key-12345"))
+	sum2 := sha256.Sum256([]byte("dev-key-67890"))
+	clients := []apikeys.Client{
+		{ID: "client-1", KeyHashSHA256: hex.EncodeToString(sum1[:]), Enabled: true, Tier: "standard"},
+		{ID: "client-2", KeyHashSHA256: hex.EncodeToString(sum2[:]), Enabled: true, Tier: "standard"},
+	}
+	mw := apikeys.Middleware(clients)
 	handler := mw(dummyHandler)
 
 	rec := httptest.NewRecorder()

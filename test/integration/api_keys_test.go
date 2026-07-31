@@ -3,6 +3,8 @@
 package integration
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -19,6 +21,11 @@ import (
 	"github.com/flaviodemusso/api-gateway/internal/proxy"
 	"github.com/flaviodemusso/api-gateway/internal/routing"
 )
+
+func hashKey(k string) string {
+	sum := sha256.Sum256([]byte(k))
+	return hex.EncodeToString(sum[:])
+}
 
 func TestIntegration_APIKeys(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,14 +44,22 @@ func TestIntegration_APIKeys(t *testing.T) {
 		UpstreamTimeout:     5 * time.Second,
 	})
 
-	validKeys := []string{"valid-secret-key-1", "valid-secret-key-2"}
-	apiKeyMW := apikeys.Middleware(validKeys)
+	clients := []apikeys.Client{
+		{ID: "client-1", KeyHashSHA256: hashKey("valid-secret-key-1"), Enabled: true, Tier: "premium"},
+		{ID: "client-2", KeyHashSHA256: hashKey("valid-secret-key-2"), Enabled: false, Tier: "basic"},
+	}
+	apiKeyMW := apikeys.Middleware(clients)
 
 	routes := []routing.Route{
 		{
 			Method:     http.MethodGet,
 			PathPrefix: "/api",
 			Handler:    apiKeyMW(proxyHandler),
+		},
+		{
+			Method:     http.MethodGet,
+			PathPrefix: "/public",
+			Handler:    proxyHandler,
 		},
 	}
 
@@ -131,6 +146,41 @@ func TestIntegration_APIKeys(t *testing.T) {
 		}
 	})
 
+	t.Run("disabled client returns 401", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, gatewayServer.URL+"/api/hello", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("X-API-Key", "valid-secret-key-2")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+		}
+	})
+
+	t.Run("public route bypasses auth", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, gatewayServer.URL+"/public/hello", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+	})
+
 	t.Run("verify metrics recording", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -145,3 +195,4 @@ func TestIntegration_APIKeys(t *testing.T) {
 		}
 	})
 }
+

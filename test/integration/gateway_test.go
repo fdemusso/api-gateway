@@ -5,6 +5,8 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -501,7 +503,13 @@ func TestGateway_RateLimitingEnforced(t *testing.T) {
 		Timeout:          200 * time.Millisecond,
 	}, logger)
 	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
-	apiKeyMiddleware := apikeys.Middleware([]string{"valid-key"})
+	validKeyHash := func(k string) string {
+		sum := sha256.Sum256([]byte(k))
+		return hex.EncodeToString(sum[:])
+	}("valid-key")
+	apiKeyMiddleware := apikeys.Middleware([]apikeys.Client{
+		{ID: "client-test", KeyHashSHA256: validKeyHash, Enabled: true, Tier: "standard"},
+	})
 
 	proxyHandler := proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 2 * time.Second})
 
@@ -583,7 +591,11 @@ func TestGateway_RateLimiting_FailOpenOnRedisOutage(t *testing.T) {
 		Timeout:          50 * time.Millisecond,
 	}, logger)
 	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
-	apiKeyMiddleware := apikeys.Middleware([]string{"valid-key"})
+	sum := sha256.Sum256([]byte("valid-key"))
+	validKeyHash := hex.EncodeToString(sum[:])
+	apiKeyMiddleware := apikeys.Middleware([]apikeys.Client{
+		{ID: "client-test", KeyHashSHA256: validKeyHash, Enabled: true, Tier: "standard"},
+	})
 
 	proxyHandler := proxy.New(target, proxy.Config{MaxRequestBodyBytes: maxBodyBytes, UpstreamTimeout: 2 * time.Second})
 

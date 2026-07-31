@@ -1,7 +1,7 @@
 
 # API Gateway
 
-> A lightweight, production-grade Go HTTP reverse proxy and API Gateway featuring Redis-backed token bucket rate limiting, API key authentication, and end-to-end deadline enforcement.
+> A lightweight, production-grade Go HTTP reverse proxy and API Gateway featuring Redis-backed token bucket rate limiting, SHA-256 API key authentication with client identity context, per-route auth enforcement, and end-to-end deadline enforcement.
 
 ---
 
@@ -10,13 +10,14 @@
 ### What it is
 * A high-throughput, low-latency API Gateway written in idiomatic Go using standard library `net/http` and `httputil.ReverseProxy`.
 * A distributed, token-bucket rate limiter powered by Redis and atomic Lua scripts.
+* An authenticated entry point supporting SHA-256 hashed API key verification with client identity context propagation (`client_id`, `tier`, `auth_subject`).
 * A robust proxy enforcing request body payload limits, client deadlines, correlation ID tracking (`X-Request-Id`), and fail-open resilience.
 * A clean reference implementation built using a strict vertical-slice methodology.
 
 ### What it isn't
 * An all-in-one Enterprise Gateway platform (it is not Kong, Tyk, or Envoy).
 * A dynamic service-discovery router with hot-reloading plugin systems.
-* An identity provider (no OAuth2/OIDC issuing or JWT signature verification built-in).
+* An identity provider (no OAuth2/OIDC issuing built-in).
 
 ---
 
@@ -25,7 +26,9 @@
 * **Reverse Proxying**: Method + path prefix matching with transparent header propagation (`X-Request-Id`).
 * **Distributed Rate Limiting**: Redis-backed token bucket algorithm with sub-millisecond atomic Lua execution.
 * **Fail-Open Resilience**: If Redis experiences latency spikes or outages, rate-limiting fails open to maintain service availability while recording telemetry.
-* **Authentication**: Fast header-based API key validation (`X-API-Key`).
+* **SHA-256 API Key Authentication**: Header-based key validation (`X-API-Key`) hashed at runtime using SHA-256 and compared in constant-time (`crypto/subtle.ConstantTimeCompare`) against configured client hex digests. Zero plain-text credentials at rest.
+* **Client Identity Context**: Binds keys to structured client profiles (`client_id`, `tier`, `enabled`) and injects identity into request contexts for downstream logging, rate-limiting, and auditing.
+* **Per-Route Auth Enforcement**: Route-level `auth_required` configuration allows public endpoints (e.g. `/healthz`) to bypass authentication while protecting API routes.
 * **Safety & Limits**: Enforces global request body size caps (`max_request_body_bytes`) and upstream context deadlines (`upstream_request_timeout`).
 * **Observability**: Prometheus metrics endpoint (`:9090/metrics`) exporting counters and latency distribution histograms (`request_duration_seconds_bucket`), alongside structured JSON logging (`slog`).
 * **Health Monitoring**: Dedicated `/healthz` endpoint for container orchestrator readiness and liveness probes.
@@ -42,19 +45,20 @@ graph TD
     Upstream["Upstream Service (:9000)"]
 
     Client -->|"GET /api (X-API-Key)"| Gateway
+    Gateway -->|"Check Key Hash (SHA-256 Hex)"| Gateway
     Gateway -->|"Check Token (Atomic Lua)"| Redis
     Redis -->|"Allowed / Fail-Open"| Gateway
-    Gateway -->|"Forward Proxy (Connection Pool)"| Upstream
+    Gateway -->|"Forward Proxy (Context: ClientID, Tier)"| Upstream
     Upstream -->|"HTTP 200 OK"| Gateway
     Gateway -->|"HTTP Response (X-Request-Id)"| Client
 ```
 
 ### Request Pipeline Lifecycle
 1. **Observability & Request ID**: Middleware assigns or extracts `X-Request-Id` and initializes latency tracking.
-2. **API Key Authentication**: Validates `X-API-Key` against allowed configured keys.
+2. **Per-Route API Key Authentication**: If `auth_required: true` for the matched route, computes the SHA-256 hex digest of `X-API-Key`, compares it in constant-time against configured enabled clients, and injects `client_id`, `tier`, and `auth_subject="api_key"` into `r.Context()`. Rejects missing/invalid keys or disabled clients with HTTP 401.
 3. **Rate Limiting**: Checks Redis token bucket via atomic Lua script. Proceeds if allowed or if Redis is unreachable (fail-open).
 4. **Proxy & Deadline Enforcement**: Wraps request context with `UpstreamTimeout`, caps request body size, and proxies to upstream via an optimized connection pool.
-5. **Error Classification**: Maps failures cleanly to standard status codes (`404` Not Found, `413` Payload Too Large, `502` Bad Gateway, `504` Gateway Timeout).
+5. **Error Classification**: Maps failures cleanly to standard status codes (`401` Unauthorized, `404` Not Found, `413` Payload Too Large, `502` Bad Gateway, `504` Gateway Timeout).
 
 ---
 
@@ -76,7 +80,7 @@ docker compose -f deployments/docker-compose.yml up -d --build
 Test an authenticated proxy request:
 
 ```sh
-curl -i -H "X-API-Key: dev-key-12345" http://localhost:8080/api
+curl -i -H "X-API-Key: password" http://localhost:8080/api
 ```
 
 Check metrics:
@@ -113,9 +117,15 @@ shutdown_drain_timeout: "5s"
 max_request_body_bytes: 1048576       # 1 MB
 upstream_request_timeout: "15s"
 
-api_keys:
-  - "dev-key-12345"
-  - "dev-key-67890"
+clients:
+  - client_id: "client-alpha"
+    key_hash_sha256: "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8" # SHA-256 hex of "password"
+    enabled: true
+    tier: "premium"
+  - client_id: "client-beta"
+    key_hash_sha256: "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b" # SHA-256 hex of "secret123"
+    enabled: false
+    tier: "basic"
 
 rate_limit:
   capacity: 100
@@ -128,6 +138,7 @@ routes:
     method: "GET"
     path_prefix: "/api"
     upstream: "http://mockupstream:9000"
+    auth_required: true
 ```
 
 ### Essential Environment Overrides
@@ -135,6 +146,7 @@ routes:
 - `GATEWAY_REDIS_ADDR`: Redis host/port (e.g. `redis:6379`).
 - `GATEWAY_RATE_LIMIT_CAPACITY`: Token bucket capacity override.
 - `GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SEC`: Tokens refilled per second override.
+- `GATEWAY_CLIENTS_JSON`: Override configured clients with a JSON string (e.g. `[{"client_id":"c1","key_hash_sha256":"...","enabled":true,"tier":"pro"}]`).
 
 ---
 
@@ -157,8 +169,8 @@ k6 run benchmarks/k6/script.js
 | Benchmark Test | Benchmark Target | Measured Latency / Op | Throughput / Rate | Memory / Op | Allocations |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **`BenchmarkRoutingMatch`** | Longest-prefix route resolution | **8.5 ns/op** | **140,700,000 ops/sec** | 0 B/op | 0 allocs/op |
-| **`BenchmarkAPIKeyAuth`** | Constant-time `X-API-Key` auth | **58.3 ns/op** | **19,800,000 ops/sec** | 16 B/op | 1 allocs/op |
-| **`BenchmarkGatewayThroughput`** | Full end-to-end Gateway pipeline | **24.3 µs/op** | **41,102 req/sec** | 48.1 KB/op | 185 allocs/op |
+| **`BenchmarkAPIKeyAuth`** | Constant-time SHA-256 `X-API-Key` auth | **298.0 ns/op** | **3,350,000 ops/sec** | 656 B/op | 10 allocs/op |
+| **`BenchmarkGatewayThroughput`** | Full end-to-end Gateway pipeline | **23.8 µs/op** | **41,900 req/sec** | 48.7 KB/op | 194 allocs/op |
 
 ### Performance & Latency Visualization
 
@@ -166,12 +178,15 @@ k6 run benchmarks/k6/script.js
 
 ### Performance Takeaways
 1. **Zero-Allocation Routing**: Route resolution operates in **8.5 nanoseconds** with **0 heap allocations**, eliminating routing overhead completely on hot paths.
-2. **Constant-Time Security**: API key validation executes in **58.3 nanoseconds** using constant-time string comparison (`crypto/subtle.ConstantTimeCompare`) to eliminate timing side-channel attacks without degrading throughput.
-3. **High Parallel Throughput**: A single Go API Gateway instance sustains **>40,000 requests/sec** under high parallel client concurrency across the complete pipeline (Auth + Rate Limiting + Routing + Proxying + Observability).
+2. **Constant-Time Cryptographic Security**: SHA-256 API key digest verification and client matching executes in **sub-microsecond time (~298 nanoseconds)** using `crypto/subtle.ConstantTimeCompare` to eliminate timing side-channel attacks without degrading throughput.
+3. **High Parallel Throughput**: A single Go API Gateway instance sustains **>41,000 requests/sec** under high parallel client concurrency across the complete pipeline (Auth + Rate Limiting + Routing + Proxying + Observability).
 
 ---
 
 ## 7. Key Architecture & Design Decisions
+
+### SHA-256 Key Hashing & Constant-Time Security
+API keys are never stored in plain text in configuration files or environment variables. Instead, clients configure SHA-256 hexadecimal digests (`key_hash_sha256`). When a request arrives with an `X-API-Key` header, the gateway computes its SHA-256 digest and compares it against active client hashes using `crypto/subtle.ConstantTimeCompare`. This guarantees immunity against timing side-channel attacks and prevents credential leaks if configuration files are inspected or logged.
 
 ### Token Bucket over Fixed / Sliding Window
 The Token Bucket algorithm was selected because it allows natural traffic bursts up to `capacity` while strictly enforcing a smooth average refill rate over time (`refill_rate_per_sec`). Unlike fixed window algorithms, it prevents boundary-reset spike vulnerabilities.
@@ -217,3 +232,4 @@ This repository serves as a clean, idiomatic template for building production mi
 ## 11. License
 
 [MIT](LICENSE) © Flavio Demusso
+

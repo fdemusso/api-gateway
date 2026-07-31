@@ -131,33 +131,43 @@ routes:
 	}
 }
 
-func TestLoad_APIKeys(t *testing.T) {
+func TestLoad_Clients(t *testing.T) {
 	path := writeTempConfig(t, `
-api_keys:
-  - "key1"
-  - "key2"
+clients:
+  - client_id: "c1"
+    key_hash_sha256: "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8"
+    enabled: true
+    tier: "premium"
+  - client_id: "c2"
+    key_hash_sha256: "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    enabled: false
+    tier: "basic"
 routes:
   - name: "root"
     method: "GET"
     path_prefix: "/"
     upstream: "http://localhost:9000"
+    auth_required: true
 `)
 
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if len(cfg.APIKeys) != 2 || cfg.APIKeys[0] != "key1" || cfg.APIKeys[1] != "key2" {
-		t.Errorf("APIKeys = %v, want [key1 key2]", cfg.APIKeys)
+	if len(cfg.Clients) != 2 || cfg.Clients[0].ClientID != "c1" || cfg.Clients[1].ClientID != "c2" {
+		t.Errorf("Clients = %v, want [c1 c2]", cfg.Clients)
+	}
+	if !cfg.Routes[0].AuthRequired {
+		t.Errorf("AuthRequired = false, want true")
 	}
 
-	t.Setenv("GATEWAY_API_KEYS", "envkey1, envkey2")
+	t.Setenv("GATEWAY_CLIENTS_JSON", `[{"client_id":"env_c1","key_hash_sha256":"5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8","enabled":true,"tier":"pro"}]`)
 	cfgEnv, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load with env override: %v", err)
 	}
-	if len(cfgEnv.APIKeys) != 2 || cfgEnv.APIKeys[0] != "envkey1" || cfgEnv.APIKeys[1] != "envkey2" {
-		t.Errorf("APIKeys from env = %v, want [envkey1 envkey2]", cfgEnv.APIKeys)
+	if len(cfgEnv.Clients) != 1 || cfgEnv.Clients[0].ClientID != "env_c1" {
+		t.Errorf("Clients from env = %v, want [env_c1]", cfgEnv.Clients)
 	}
 }
 
@@ -261,10 +271,48 @@ routes:
 		"no routes": `
 listen_addr: ":8080"
 `,
-		"empty api key": `
-api_keys:
-  - "valid-key"
-  - "  "
+		"empty client_id": `
+clients:
+  - client_id: " "
+    key_hash_sha256: "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8"
+    enabled: true
+    tier: "standard"
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`,
+		"empty tier": `
+clients:
+  - client_id: "c1"
+    key_hash_sha256: "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8"
+    enabled: true
+    tier: " "
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`,
+		"invalid key_hash_sha256 length": `
+clients:
+  - client_id: "c1"
+    key_hash_sha256: "too-short"
+    enabled: true
+    tier: "standard"
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`,
+		"invalid key_hash_sha256 non-hex": `
+clients:
+  - client_id: "c1"
+    key_hash_sha256: "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542ZZ"
+    enabled: true
+    tier: "standard"
 routes:
   - name: "root"
     method: "GET"
@@ -302,3 +350,4 @@ routes:
 		})
 	}
 }
+

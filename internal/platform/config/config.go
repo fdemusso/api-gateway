@@ -3,6 +3,8 @@
 package config
 
 import (
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +16,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// ClientConfig holds SHA-256 key hash and client metadata.
+type ClientConfig struct {
+	ClientID      string `yaml:"client_id" json:"client_id"`
+	KeyHashSHA256 string `yaml:"key_hash_sha256" json:"key_hash_sha256"`
+	Enabled       bool   `yaml:"enabled" json:"enabled"`
+	Tier          string `yaml:"tier" json:"tier"`
+}
+
 // Route is a single method + path-prefix mapping to an upstream target.
 type Route struct {
 	// Name is the unique, operator-facing identifier for the route.
@@ -24,6 +34,8 @@ type Route struct {
 	PathPrefix string `yaml:"path_prefix"`
 	// Upstream is the URL of the upstream server to forward matching requests to.
 	Upstream string `yaml:"upstream"`
+	// AuthRequired indicates if API key authentication is required for this route.
+	AuthRequired bool `yaml:"auth_required"`
 }
 
 // allowedMethods is the closed set of HTTP methods a route may declare.
@@ -57,8 +69,8 @@ type Config struct {
 	MaxRequestBodyBytes int64
 	// UpstreamRequestTimeout is the timeout duration for proxy requests to upstream servers.
 	UpstreamRequestTimeout time.Duration
-	// APIKeys is the list of valid API keys for authentication.
-	APIKeys []string
+	// Clients is the list of configured clients for authentication.
+	Clients []ClientConfig
 	// RateLimit is the token bucket rate limiter configuration.
 	RateLimit RateLimitConfig
 	// Routes is the list of configured routing rules.
@@ -80,7 +92,7 @@ type rawConfig struct {
 	ShutdownDrainTimeout   string             `yaml:"shutdown_drain_timeout"`
 	MaxRequestBodyBytes    int64              `yaml:"max_request_body_bytes"`
 	UpstreamRequestTimeout string             `yaml:"upstream_request_timeout"`
-	APIKeys                []string           `yaml:"api_keys"`
+	Clients                []ClientConfig     `yaml:"clients"`
 	RateLimit              rawRateLimitConfig `yaml:"rate_limit"`
 	Routes                 []Route            `yaml:"routes"`
 }
@@ -110,7 +122,7 @@ func Load(path string) (Config, error) {
 		ListenAddr:          raw.ListenAddr,
 		MetricsAddr:         raw.MetricsAddr,
 		MaxRequestBodyBytes: raw.MaxRequestBodyBytes,
-		APIKeys:             raw.APIKeys,
+		Clients:             raw.Clients,
 		RateLimit: RateLimitConfig{
 			Capacity:         raw.RateLimit.Capacity,
 			RefillRatePerSec: raw.RateLimit.RefillRatePerSec,
@@ -209,13 +221,12 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		cfg.UpstreamRequestTimeout = d
 	}
-	if v := os.Getenv("GATEWAY_API_KEYS"); v != "" {
-		parts := strings.Split(v, ",")
-		keys := make([]string, 0, len(parts))
-		for _, p := range parts {
-			keys = append(keys, strings.TrimSpace(p))
+	if v := os.Getenv("GATEWAY_CLIENTS_JSON"); v != "" {
+		var clients []ClientConfig
+		if err := json.Unmarshal([]byte(v), &clients); err != nil {
+			return fmt.Errorf("config: parse GATEWAY_CLIENTS_JSON: %w", err)
 		}
-		cfg.APIKeys = keys
+		cfg.Clients = clients
 	}
 	if v := os.Getenv("GATEWAY_RATE_LIMIT_CAPACITY"); v != "" {
 		var f float64
@@ -257,9 +268,18 @@ func validate(cfg Config) error {
 	if cfg.RateLimit.RedisTimeout <= 0 {
 		return errors.New("config: rate_limit redis_timeout_ms must be > 0")
 	}
-	for i, k := range cfg.APIKeys {
-		if strings.TrimSpace(k) == "" {
-			return fmt.Errorf("config: api_keys index %d is empty", i)
+	for _, c := range cfg.Clients {
+		if strings.TrimSpace(c.ClientID) == "" {
+			return errors.New("config: client client_id is required")
+		}
+		if strings.TrimSpace(c.Tier) == "" {
+			return fmt.Errorf("config: client %q: tier is required", c.ClientID)
+		}
+		if len(c.KeyHashSHA256) != 64 {
+			return fmt.Errorf("config: client %q: key_hash_sha256 must be a 64-character hex string", c.ClientID)
+		}
+		if _, err := hex.DecodeString(c.KeyHashSHA256); err != nil {
+			return fmt.Errorf("config: client %q: key_hash_sha256 must be a 64-character hex string", c.ClientID)
 		}
 	}
 	if len(cfg.Routes) == 0 {
