@@ -639,4 +639,3 @@ func TestGateway_RateLimiting_FailOpenOnRedisOutage(t *testing.T) {
 		t.Errorf("metrics missing outcome=\"rate_limit_backend_unavailable\":\n%s", mBody)
 	}
 }
-

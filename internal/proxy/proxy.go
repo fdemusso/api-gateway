@@ -22,6 +22,8 @@ type Config struct {
 	MaxRequestBodyBytes int64
 	// UpstreamTimeout is the maximum duration to wait for a response from the upstream server.
 	UpstreamTimeout time.Duration
+	// Transport is an optional http.RoundTripper transport wrapper (e.g. circuit breaker transport).
+	Transport http.RoundTripper
 }
 
 type upstreamRecorder interface {
@@ -30,15 +32,18 @@ type upstreamRecorder interface {
 
 // New returns an http.Handler that reverse-proxies to target under cfg.
 func New(target *url.URL, cfg Config) http.Handler {
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          1000,
-		MaxIdleConnsPerHost:   500,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	transport := cfg.Transport
+	if transport == nil {
+		transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          1000,
+			MaxIdleConnsPerHost:   500,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
 	}
 
 	rp := &httputil.ReverseProxy{

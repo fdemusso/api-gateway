@@ -69,4 +69,3 @@ func AuthSubject(ctx context.Context) string {
 	sub, _ := ctx.Value(authSubjectKey).(string)
 	return sub
 }
-

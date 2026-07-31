@@ -5,11 +5,13 @@ package main
 import (
 	"context"
 	"flag"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/flaviodemusso/api-gateway/internal/apikeys"
 	"github.com/flaviodemusso/api-gateway/internal/healthcheck"
@@ -20,6 +22,7 @@ import (
 	"github.com/flaviodemusso/api-gateway/internal/platform/redis"
 	"github.com/flaviodemusso/api-gateway/internal/proxy"
 	"github.com/flaviodemusso/api-gateway/internal/ratelimit"
+	"github.com/flaviodemusso/api-gateway/internal/resilience"
 	"github.com/flaviodemusso/api-gateway/internal/routing"
 )
 
@@ -42,6 +45,28 @@ func main() {
 	defer redisClient.Close()
 
 	reg := observability.NewRegistry()
+	cbMetrics := observability.NewCircuitBreakerMetrics(reg)
+	resilienceManager := resilience.NewManager(cbMetrics, resilience.Config{
+		Enabled:                  cfg.CircuitBreaker.Enabled,
+		FailureThreshold:         cfg.CircuitBreaker.FailureThreshold,
+		OpenTimeout:              cfg.CircuitBreaker.OpenTimeout,
+		HalfOpenMaxProbes:        cfg.CircuitBreaker.HalfOpenMaxProbes,
+		HalfOpenSuccessThreshold: cfg.CircuitBreaker.HalfOpenSuccessThreshold,
+		CountHTTP500:             cfg.CircuitBreaker.CountHTTP500,
+	})
+
+	baseTransport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          1000,
+		MaxIdleConnsPerHost:   500,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	resilienceTransport := resilience.NewTransport(baseTransport)
+
 	rateLimiter := ratelimit.New(redisClient, ratelimit.Config{
 		Capacity:         cfg.RateLimit.Capacity,
 		RefillRatePerSec: cfg.RateLimit.RefillRatePerSec,
@@ -68,8 +93,41 @@ func main() {
 		h := proxy.New(target, proxy.Config{
 			MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			UpstreamTimeout:     cfg.UpstreamRequestTimeout,
+			Transport:           resilienceTransport,
 		})
-		handler := rateLimitMiddleware(h)
+
+		cbCfg := resilience.Config{
+			Enabled:                  cfg.CircuitBreaker.Enabled,
+			FailureThreshold:         cfg.CircuitBreaker.FailureThreshold,
+			OpenTimeout:              cfg.CircuitBreaker.OpenTimeout,
+			HalfOpenMaxProbes:        cfg.CircuitBreaker.HalfOpenMaxProbes,
+			HalfOpenSuccessThreshold: cfg.CircuitBreaker.HalfOpenSuccessThreshold,
+			CountHTTP500:             cfg.CircuitBreaker.CountHTTP500,
+		}
+		if r.CircuitBreaker != nil {
+			cbCfg.Enabled = r.CircuitBreaker.Enabled
+			if r.CircuitBreaker.FailureThreshold > 0 {
+				cbCfg.FailureThreshold = r.CircuitBreaker.FailureThreshold
+			}
+			if r.CircuitBreaker.OpenTimeout > 0 {
+				cbCfg.OpenTimeout = r.CircuitBreaker.OpenTimeout
+			}
+			if r.CircuitBreaker.HalfOpenMaxProbes > 0 {
+				cbCfg.HalfOpenMaxProbes = r.CircuitBreaker.HalfOpenMaxProbes
+			}
+			if r.CircuitBreaker.HalfOpenSuccessThreshold > 0 {
+				cbCfg.HalfOpenSuccessThreshold = r.CircuitBreaker.HalfOpenSuccessThreshold
+			}
+			cbCfg.CountHTTP500 = r.CircuitBreaker.CountHTTP500
+		}
+		upstreamRef := r.UpstreamRef
+		if upstreamRef == "" {
+			upstreamRef = r.Name
+		}
+		resilienceManager.GetOrRegister(upstreamRef, cbCfg)
+
+		handler := resilience.Middleware(resilienceManager, upstreamRef)(h)
+		handler = rateLimitMiddleware(handler)
 		if r.AuthRequired {
 			handler = apiKeyMiddleware(handler)
 		}

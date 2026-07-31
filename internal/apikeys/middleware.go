@@ -56,4 +56,3 @@ func Middleware(clients []Client) func(http.Handler) http.Handler {
 		})
 	}
 }
-

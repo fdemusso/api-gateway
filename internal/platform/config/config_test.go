@@ -339,6 +339,16 @@ routes:
     path_prefix: "/"
     upstream: "http://localhost:9000"
 `,
+		"circuit_breaker failure_threshold <= 0": `
+circuit_breaker:
+  enabled: true
+  failure_threshold: -1
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`,
 	}
 
 	for name, body := range cases {
@@ -351,3 +361,44 @@ routes:
 	}
 }
 
+func TestLoad_CircuitBreaker(t *testing.T) {
+	path := writeTempConfig(t, `
+circuit_breaker:
+  enabled: true
+  failure_threshold: 3
+  open_timeout: "5s"
+  half_open_max_probes: 2
+  half_open_success_threshold: 2
+  count_http_500: true
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+    upstream_ref: "auth-service"
+    circuit_breaker:
+      enabled: true
+      failure_threshold: 10
+`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if !cfg.CircuitBreaker.Enabled {
+		t.Errorf("CircuitBreaker.Enabled = false, want true")
+	}
+	if cfg.CircuitBreaker.FailureThreshold != 3 {
+		t.Errorf("CircuitBreaker.FailureThreshold = %d, want 3", cfg.CircuitBreaker.FailureThreshold)
+	}
+	if cfg.CircuitBreaker.OpenTimeout != 5*time.Second {
+		t.Errorf("CircuitBreaker.OpenTimeout = %v, want 5s", cfg.CircuitBreaker.OpenTimeout)
+	}
+	if cfg.Routes[0].UpstreamRef != "auth-service" {
+		t.Errorf("UpstreamRef = %q, want 'auth-service'", cfg.Routes[0].UpstreamRef)
+	}
+	if cfg.Routes[0].CircuitBreaker == nil || cfg.Routes[0].CircuitBreaker.FailureThreshold != 10 {
+		t.Errorf("Route CircuitBreaker.FailureThreshold = %v, want 10", cfg.Routes[0].CircuitBreaker)
+	}
+}

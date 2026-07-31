@@ -1,7 +1,6 @@
-
 # API Gateway
 
-> A lightweight, production-grade Go HTTP reverse proxy and API Gateway featuring Redis-backed token bucket rate limiting, SHA-256 API key authentication with client identity context, per-route auth enforcement, and end-to-end deadline enforcement.
+> A lightweight, production-grade Go HTTP reverse proxy and API Gateway featuring Redis-backed token bucket rate limiting, SHA-256 API key authentication with client identity context, in-memory upstream HTTP circuit breaking, per-route policy enforcement, and end-to-end deadline management.
 
 ---
 
@@ -9,10 +8,11 @@
 
 ### What it is
 * A high-throughput, low-latency API Gateway written in idiomatic Go using standard library `net/http` and `httputil.ReverseProxy`.
+* An in-memory, thread-safe Upstream HTTP Circuit Breaker (`internal/resilience`) protecting gateway threads against cascading upstream failures with fast-fail `503 Service Unavailable` diagnostics.
 * A distributed, token-bucket rate limiter powered by Redis and atomic Lua scripts.
 * An authenticated entry point supporting SHA-256 hashed API key verification with client identity context propagation (`client_id`, `tier`, `auth_subject`).
 * A robust proxy enforcing request body payload limits, client deadlines, correlation ID tracking (`X-Request-Id`), and fail-open resilience.
-* A clean reference implementation built using a strict vertical-slice methodology.
+* A clean reference implementation built using a strict Vertical Slice Architecture (VSA) methodology.
 
 ### What it isn't
 * An all-in-one Enterprise Gateway platform (it is not Kong, Tyk, or Envoy).
@@ -24,13 +24,14 @@
 ## 2. Features
 
 * **Reverse Proxying**: Method + path prefix matching with transparent header propagation (`X-Request-Id`).
+* **Upstream HTTP Circuit Breaker**: In-memory state machine (`Closed`, `Open`, `Half-Open`) keyed by logical upstream references (`upstream_ref`). Intercepts transport errors (connection refused, timeouts, unexpected EOF) and HTTP `502`, `503`, `504` status codes (with optional `500` counting), returning fast `503 Service Unavailable` responses with `X-Circuit-Breaker: open`, `X-Upstream`, `Retry-After`, and standard JSON error body. 4xx client errors (401, 403, 404, 429) never trip the breaker.
 * **Distributed Rate Limiting**: Redis-backed token bucket algorithm with sub-millisecond atomic Lua execution.
-* **Fail-Open Resilience**: If Redis experiences latency spikes or outages, rate-limiting fails open to maintain service availability while recording telemetry.
+* **Fail-Open Rate Limiting**: If Redis experiences latency spikes or outages, rate-limiting fails open to maintain service availability while recording telemetry.
 * **SHA-256 API Key Authentication**: Header-based key validation (`X-API-Key`) hashed at runtime using SHA-256 and compared in constant-time (`crypto/subtle.ConstantTimeCompare`) against configured client hex digests. Zero plain-text credentials at rest.
 * **Client Identity Context**: Binds keys to structured client profiles (`client_id`, `tier`, `enabled`) and injects identity into request contexts for downstream logging, rate-limiting, and auditing.
-* **Per-Route Auth Enforcement**: Route-level `auth_required` configuration allows public endpoints (e.g. `/healthz`) to bypass authentication while protecting API routes.
+* **Per-Route Policy Enforcement**: Route-level `auth_required` and `circuit_breaker` overrides allow fine-grained protection on a per-route basis.
 * **Safety & Limits**: Enforces global request body size caps (`max_request_body_bytes`) and upstream context deadlines (`upstream_request_timeout`).
-* **Observability**: Prometheus metrics endpoint (`:9090/metrics`) exporting counters and latency distribution histograms (`request_duration_seconds_bucket`), alongside structured JSON logging (`slog`).
+* **Observability**: Prometheus metrics endpoint (`:9090/metrics`) exporting request counters, latency distribution histograms (`request_duration_seconds_bucket`), and circuit breaker state/trip metrics (`circuit_breaker_state`, `circuit_breaker_trip_total`, `circuit_breaker_requests_short_circuited_total`, `circuit_breaker_half_open_probes_total`), alongside structured JSON logging (`slog`).
 * **Health Monitoring**: Dedicated `/healthz` endpoint for container orchestrator readiness and liveness probes.
 
 ---
@@ -42,14 +43,17 @@ graph TD
     Client["Client (HTTP)"]
     Gateway["Go API Gateway (:8080)"]
     Redis[("Redis Token Bucket (:6379)")]
+    CircuitBreaker["In-Memory Circuit Breaker"]
     Upstream["Upstream Service (:9000)"]
 
     Client -->|"GET /api (X-API-Key)"| Gateway
-    Gateway -->|"Check Key Hash (SHA-256 Hex)"| Gateway
-    Gateway -->|"Check Token (Atomic Lua)"| Redis
+    Gateway -->|"1. Check Key Hash (SHA-256 Hex)"| Gateway
+    Gateway -->|"2. Check Rate Limit (Atomic Lua)"| Redis
     Redis -->|"Allowed / Fail-Open"| Gateway
-    Gateway -->|"Forward Proxy (Context: ClientID, Tier)"| Upstream
-    Upstream -->|"HTTP 200 OK"| Gateway
+    Gateway -->|"3. Circuit Check (State: Closed/Half-Open)"| CircuitBreaker
+    CircuitBreaker -->|"4. RoundTrip Proxy Request"| Upstream
+    Upstream -->|"HTTP 200 OK / Error Result"| CircuitBreaker
+    CircuitBreaker -->|"Track Upstream Result"| Gateway
     Gateway -->|"HTTP Response (X-Request-Id)"| Client
 ```
 
@@ -57,8 +61,9 @@ graph TD
 1. **Observability & Request ID**: Middleware assigns or extracts `X-Request-Id` and initializes latency tracking.
 2. **Per-Route API Key Authentication**: If `auth_required: true` for the matched route, computes the SHA-256 hex digest of `X-API-Key`, compares it in constant-time against configured enabled clients, and injects `client_id`, `tier`, and `auth_subject="api_key"` into `r.Context()`. Rejects missing/invalid keys or disabled clients with HTTP 401.
 3. **Rate Limiting**: Checks Redis token bucket via atomic Lua script. Proceeds if allowed or if Redis is unreachable (fail-open).
-4. **Proxy & Deadline Enforcement**: Wraps request context with `UpstreamTimeout`, caps request body size, and proxies to upstream via an optimized connection pool.
-5. **Error Classification**: Maps failures cleanly to standard status codes (`401` Unauthorized, `404` Not Found, `413` Payload Too Large, `502` Bad Gateway, `504` Gateway Timeout).
+4. **Circuit Breaker Policy Check**: Evaluates circuit state (`Closed`, `Open`, `Half-Open`) for the target `upstream_ref`. If `Open` or saturated `Half-Open`, short-circuits with `503 Service Unavailable`, `X-Circuit-Breaker: open`, `Retry-After: <secs>`, and standard JSON error response without making an outbound network call.
+5. **Proxy & Transport Accounting**: Wraps outbound `http.Transport`, captures transport errors (`dial tcp`, connection resets, timeouts) and HTTP error status codes, updates circuit counters (`OnResult`), and proxies to upstream with context deadline enforcement.
+6. **Error Classification**: Maps failures cleanly to standard status codes (`401` Unauthorized, `404` Not Found, `413` Payload Too Large, `502` Bad Gateway, `503` Service Unavailable, `504` Gateway Timeout).
 
 ---
 
@@ -133,12 +138,24 @@ rate_limit:
   redis_addr: "redis:6379"
   redis_timeout_ms: 200
 
+circuit_breaker:
+  enabled: true
+  failure_threshold: 5
+  open_timeout: "10s"
+  half_open_max_probes: 3
+  half_open_success_threshold: 3
+  count_http_500: false
+
 routes:
   - name: "mock-api"
     method: "GET"
     path_prefix: "/api"
     upstream: "http://mockupstream:9000"
+    upstream_ref: "mock-service"
     auth_required: true
+    circuit_breaker:
+      enabled: true
+      failure_threshold: 3
 ```
 
 ### Essential Environment Overrides
@@ -146,6 +163,10 @@ routes:
 - `GATEWAY_REDIS_ADDR`: Redis host/port (e.g. `redis:6379`).
 - `GATEWAY_RATE_LIMIT_CAPACITY`: Token bucket capacity override.
 - `GATEWAY_RATE_LIMIT_REFILL_RATE_PER_SEC`: Tokens refilled per second override.
+- `GATEWAY_CIRCUIT_BREAKER_ENABLED`: Enable/disable circuit breaker globally (`true`/`false`).
+- `GATEWAY_CIRCUIT_BREAKER_FAILURE_THRESHOLD`: Consecutive failure threshold before tripping circuit.
+- `GATEWAY_CIRCUIT_BREAKER_OPEN_TIMEOUT`: Duration circuit remains open before entering half-open state (e.g. `"10s"`).
+- `GATEWAY_CIRCUIT_BREAKER_COUNT_HTTP_500`: Include HTTP 500 status code in circuit breaker failure count (`true`/`false`).
 - `GATEWAY_CLIENTS_JSON`: Override configured clients with a JSON string (e.g. `[{"client_id":"c1","key_hash_sha256":"...","enabled":true,"tier":"pro"}]`).
 
 ---
@@ -158,7 +179,7 @@ End-to-end benchmark testing and micro-benchmarks are provided in the `benchmark
 
 ```sh
 # Run Go micro-benchmarks and end-to-end proxy throughput suite
-go test -bench=. -benchmem ./benchmarks/go/...
+go test -bench=. -benchmem ./benchmarks/go/... ./internal/resilience/...
 
 # Run k6 load test against running gateway stack
 k6 run benchmarks/k6/script.js
@@ -168,22 +189,26 @@ k6 run benchmarks/k6/script.js
 
 | Benchmark Test | Benchmark Target | Measured Latency / Op | Throughput / Rate | Memory / Op | Allocations |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`BenchmarkRoutingMatch`** | Longest-prefix route resolution | **8.5 ns/op** | **140,700,000 ops/sec** | 0 B/op | 0 allocs/op |
-| **`BenchmarkAPIKeyAuth`** | Constant-time SHA-256 `X-API-Key` auth | **298.0 ns/op** | **3,350,000 ops/sec** | 656 B/op | 10 allocs/op |
-| **`BenchmarkGatewayThroughput`** | Full end-to-end Gateway pipeline | **23.8 µs/op** | **41,900 req/sec** | 48.7 KB/op | 194 allocs/op |
-
-### Performance & Latency Visualization
-
-![API Gateway Component Latency & Performance](docs/assets/benchmark_latency_v2.svg)
+| **`BenchmarkRoutingMatch`** | Longest-prefix route resolution | **8.5 ns/op** | **140,000,000 ops/sec** | 0 B/op | 0 allocs/op |
+| **`BenchmarkCircuitBreaker_Allow`** | In-memory circuit breaker allow check | **4.0 ns/op** | **250,000,000 ops/sec** | 0 B/op | 0 allocs/op |
+| **`BenchmarkCircuitBreaker_OnResult`** | Result accounting & state machine update | **4.3 ns/op** | **230,000,000 ops/sec** | 0 B/op | 0 allocs/op |
+| **`BenchmarkAPIKeyAuth`** | Constant-time SHA-256 `X-API-Key` auth | **294.0 ns/op** | **3,400,000 ops/sec** | 656 B/op | 10 allocs/op |
+| **`BenchmarkGatewayThroughput`** | Full end-to-end Gateway pipeline | **24.6 µs/op** | **40,600 req/sec** | 48.7 KB/op | 194 allocs/op |
 
 ### Performance Takeaways
-1. **Zero-Allocation Routing**: Route resolution operates in **8.5 nanoseconds** with **0 heap allocations**, eliminating routing overhead completely on hot paths.
-2. **Constant-Time Cryptographic Security**: SHA-256 API key digest verification and client matching executes in **sub-microsecond time (~298 nanoseconds)** using `crypto/subtle.ConstantTimeCompare` to eliminate timing side-channel attacks without degrading throughput.
-3. **High Parallel Throughput**: A single Go API Gateway instance sustains **>41,000 requests/sec** under high parallel client concurrency across the complete pipeline (Auth + Rate Limiting + Routing + Proxying + Observability).
+1. **Zero-Allocation Hot-Path Primitives**: Route matching operates in **8.5 nanoseconds** and Circuit Breaker allow checks execute in **4.0 nanoseconds** with **0 heap allocations**, ensuring policy checks do not introduce latency overhead on hot request paths.
+2. **Constant-Time Cryptographic Security**: SHA-256 API key digest verification and client matching executes in **sub-microsecond time (~294 nanoseconds)** using `crypto/subtle.ConstantTimeCompare` to eliminate timing side-channel attacks without degrading throughput.
+3. **High Parallel Throughput**: A single Go API Gateway instance sustains **>40,000 requests/sec** under high parallel client concurrency across the complete pipeline (Auth + Rate Limiting + Circuit Breaker + Routing + Proxying + Observability).
 
 ---
 
 ## 7. Key Architecture & Design Decisions
+
+### In-Memory Circuit Breaker Keyed by Logical Upstream
+Circuit breakers are maintained strictly in-memory per gateway instance using `sync.Mutex` and atomic state checks, avoiding extra network hops to Redis/databases on the proxy path. Breakers are grouped by logical backend reference (`upstream_ref`) rather than client identity or URL path, shielding shared upstream infrastructure across all routes targeting that service.
+
+### Exclusion of 4xx Client Errors from Circuit Tripping
+Client-side errors (401 Unauthorized, 403 Forbidden, 404 Not Found, 429 Rate Limited) never count as failures for the circuit breaker. Only true infrastructure degradation—network dial errors, connection timeouts, reset connections, 502 Bad Gateway, 503 Service Unavailable, and 504 Gateway Timeout—trips the breaker. This prevents malicious or buggy client requests from tripping upstream circuits for legitimate users.
 
 ### SHA-256 Key Hashing & Constant-Time Security
 API keys are never stored in plain text in configuration files or environment variables. Instead, clients configure SHA-256 hexadecimal digests (`key_hash_sha256`). When a request arrives with an `X-API-Key` header, the gateway computes its SHA-256 digest and compares it against active client hashes using `crypto/subtle.ConstantTimeCompare`. This guarantees immunity against timing side-channel attacks and prevents credential leaks if configuration files are inspected or logged.
@@ -194,9 +219,6 @@ The Token Bucket algorithm was selected because it allows natural traffic bursts
 ### Fail-Open Policy on Redis Outage
 If Redis is temporarily unavailable or times out (`redis_timeout_ms`), the rate-limiting middleware logs an error, increments a degraded operational metric, and **allows the request to proceed (fail-open)**. Dropping valid customer traffic during an internal infrastructure degradation is unacceptable for a primary entry gateway.
 
-### Redis as Centralized Single Source of Truth
-Rate limit states are maintained in a centralized Redis cluster rather than local in-memory maps. This allows horizontal scaling of gateway instances behind an L4 load balancer while maintaining consistent, cluster-wide rate limits per API key.
-
 ---
 
 ## 8. Development Methodology
@@ -205,7 +227,7 @@ This codebase was designed and delivered using a custom, highly disciplined vari
 
 ### Core Principles Applied:
 * **Thin Vertical Slices**: Features were implemented end-to-end—from domain logic to HTTP handling and configuration—one complete slice at a time.
-* **Zero Premature Abstraction**: Interfaces were created only when multiple concrete implementations existed or for deterministic unit mock testing. No empty abstractions or "future-proofing" boilerplate were added.
+* **Zero Premature Abstraction**: Interfaces were created only when multiple concrete implementations existed or for deterministic unit mock testing (e.g. `resilience.MetricsRecorder`). No empty abstractions or "future-proofing" boilerplate were added.
 * **Tight Feedback Loop**: Every slice followed a rapid test-driven loop: Domain logic -> Unit tests (`go test -race`) -> Integration tests -> Docker container smoke validation.
 * **Zero Rework**: Strict context management eliminated architectural drift and allowed the full gateway pipeline to be built, optimized, and benchmarked with production realism in record time.
 
@@ -213,7 +235,8 @@ This codebase was designed and delivered using a custom, highly disciplined vari
 
 ## 9. Trade-offs & Limitations
 
-* **Single Redis Instance**: The default compose setup uses a standalone Redis container. Production deployments should point `redis_addr` to a Redis Sentinel or Redis Cluster setup.
+* **Single-Instance Circuit Breaker State**: Circuit breaker states are local in-memory states per gateway process. Multi-instance cluster synchronization (e.g. gRPC/Redis circuit state sharing) is deliberately omitted to keep proxy latency minimal.
+* **Single Redis Instance for Rate Limiting**: The default compose setup uses a standalone Redis container. Production deployments should point `redis_addr` to a Redis Sentinel or Redis Cluster setup.
 * **Static Route Table**: Routes are loaded from YAML on startup. Dynamic route insertion via control-plane gRPC APIs is deferred.
 * **No In-Gateway Authentication Issuance**: The gateway validates API keys against a known store but does not handle user login, OAuth token exchange, or JWT signing.
 
@@ -224,12 +247,12 @@ This codebase was designed and delivered using a custom, highly disciplined vari
 This repository serves as a clean, idiomatic template for building production microservice gateways in Go. Feel free to fork and adapt:
 
 1. **Custom Middleware**: Add JWT verification or RBAC middleware in `internal/apikeys` or adjacent packages.
-2. **Custom Routing**: Extend `internal/routing` to support regex path matching or header-based routing.
-3. **Advanced Telemetry**: Export OpenTelemetry traces alongside the existing Prometheus metrics.
+2. **Custom Resilience Policies**: Extend `internal/resilience` to support automatic retries with exponential backoff and jitter.
+3. **Custom Routing**: Extend `internal/routing` to support regex path matching or header-based routing.
+4. **Advanced Telemetry**: Export OpenTelemetry traces alongside the existing Prometheus metrics.
 
 ---
 
 ## 11. License
 
 [MIT](LICENSE) © Flavio Demusso
-

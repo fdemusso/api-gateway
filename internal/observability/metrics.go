@@ -16,22 +16,35 @@ type MetricKey struct {
 	Outcome  string
 }
 
+type probeKey struct {
+	Upstream string
+	Result   string
+}
+
 var defaultBuckets = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
-// Registry tracks in-memory request count, latency totals, and latency distribution histograms labeled by route, upstream, and outcome.
+// Registry tracks in-memory request count, latency totals, latency distribution histograms, and circuit breaker metrics.
 type Registry struct {
-	mu        sync.RWMutex
-	requests  map[MetricKey]uint64
-	durations map[MetricKey]float64
-	buckets   map[MetricKey][]uint64
+	mu               sync.RWMutex
+	requests         map[MetricKey]uint64
+	durations        map[MetricKey]float64
+	buckets          map[MetricKey][]uint64
+	cbState          map[string]int
+	cbTrips          map[string]uint64
+	cbShortCircuited map[string]uint64
+	cbProbes         map[probeKey]uint64
 }
 
 // NewRegistry creates a new, initialized thread-safe metrics registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		requests:  make(map[MetricKey]uint64),
-		durations: make(map[MetricKey]float64),
-		buckets:   make(map[MetricKey][]uint64),
+		requests:         make(map[MetricKey]uint64),
+		durations:        make(map[MetricKey]float64),
+		buckets:          make(map[MetricKey][]uint64),
+		cbState:          make(map[string]int),
+		cbTrips:          make(map[string]uint64),
+		cbShortCircuited: make(map[string]uint64),
+		cbProbes:         make(map[probeKey]uint64),
 	}
 }
 
@@ -62,6 +75,68 @@ func (r *Registry) Observe(route, upstream, outcome string, durationSec float64)
 	}
 }
 
+func (r *Registry) SetCircuitBreakerState(upstream string, state int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cbState == nil {
+		r.cbState = make(map[string]int)
+	}
+	r.cbState[upstream] = state
+}
+
+func (r *Registry) IncCircuitBreakerTrip(upstream string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cbTrips == nil {
+		r.cbTrips = make(map[string]uint64)
+	}
+	r.cbTrips[upstream]++
+}
+
+func (r *Registry) IncCircuitBreakerShortCircuited(upstream string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cbShortCircuited == nil {
+		r.cbShortCircuited = make(map[string]uint64)
+	}
+	r.cbShortCircuited[upstream]++
+}
+
+func (r *Registry) IncCircuitBreakerProbe(upstream, result string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cbProbes == nil {
+		r.cbProbes = make(map[probeKey]uint64)
+	}
+	r.cbProbes[probeKey{Upstream: upstream, Result: result}]++
+}
+
+// CircuitBreakerMetrics satisfies resilience.MetricsRecorder.
+type CircuitBreakerMetrics struct {
+	reg *Registry
+}
+
+// NewCircuitBreakerMetrics creates a new adapter for CircuitBreaker metrics.
+func NewCircuitBreakerMetrics(reg *Registry) *CircuitBreakerMetrics {
+	return &CircuitBreakerMetrics{reg: reg}
+}
+
+func (m *CircuitBreakerMetrics) SetState(upstream string, state int) {
+	m.reg.SetCircuitBreakerState(upstream, state)
+}
+
+func (m *CircuitBreakerMetrics) IncTrip(upstream string) {
+	m.reg.IncCircuitBreakerTrip(upstream)
+}
+
+func (m *CircuitBreakerMetrics) IncShortCircuited(upstream string) {
+	m.reg.IncCircuitBreakerShortCircuited(upstream)
+}
+
+func (m *CircuitBreakerMetrics) IncProbe(upstream, result string) {
+	m.reg.IncCircuitBreakerProbe(upstream, result)
+}
+
 // Handler returns an http.Handler that serves Prometheus text-formatted metrics.
 func (r *Registry) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -77,6 +152,23 @@ func (r *Registry) Handler() http.Handler {
 			bCopy := make([]uint64, len(r.buckets[k]))
 			copy(bCopy, r.buckets[k])
 			bucketMap[k] = bCopy
+		}
+
+		cbStateMap := make(map[string]int, len(r.cbState))
+		for k, v := range r.cbState {
+			cbStateMap[k] = v
+		}
+		cbTripMap := make(map[string]uint64, len(r.cbTrips))
+		for k, v := range r.cbTrips {
+			cbTripMap[k] = v
+		}
+		cbShortMap := make(map[string]uint64, len(r.cbShortCircuited))
+		for k, v := range r.cbShortCircuited {
+			cbShortMap[k] = v
+		}
+		cbProbeMap := make(map[probeKey]uint64, len(r.cbProbes))
+		for k, v := range r.cbProbes {
+			cbProbeMap[k] = v
 		}
 		r.mu.RUnlock()
 
@@ -121,9 +213,65 @@ func (r *Registry) Handler() http.Handler {
 			fmt.Fprintf(&sb, "request_duration_seconds_count{outcome=%q,route=%q,upstream=%q} %d\n", k.Outcome, k.Route, k.Upstream, totalCount)
 		}
 
+		if len(cbStateMap) > 0 {
+			sb.WriteString("\n# HELP circuit_breaker_state Current state of circuit breaker.\n")
+			sb.WriteString("# TYPE circuit_breaker_state gauge\n")
+			cbStateKeys := make([]string, 0, len(cbStateMap))
+			for k := range cbStateMap {
+				cbStateKeys = append(cbStateKeys, k)
+			}
+			sort.Strings(cbStateKeys)
+			for _, k := range cbStateKeys {
+				fmt.Fprintf(&sb, "circuit_breaker_state{upstream=%q} %d\n", k, cbStateMap[k])
+			}
+		}
+
+		if len(cbTripMap) > 0 {
+			sb.WriteString("\n# HELP circuit_breaker_trip_total Total number of times circuit breaker tripped.\n")
+			sb.WriteString("# TYPE circuit_breaker_trip_total counter\n")
+			cbTripKeys := make([]string, 0, len(cbTripMap))
+			for k := range cbTripMap {
+				cbTripKeys = append(cbTripKeys, k)
+			}
+			sort.Strings(cbTripKeys)
+			for _, k := range cbTripKeys {
+				fmt.Fprintf(&sb, "circuit_breaker_trip_total{upstream=%q} %d\n", k, cbTripMap[k])
+			}
+		}
+
+		if len(cbShortMap) > 0 {
+			sb.WriteString("\n# HELP circuit_breaker_requests_short_circuited_total Total number of requests short-circuited by circuit breaker.\n")
+			sb.WriteString("# TYPE circuit_breaker_requests_short_circuited_total counter\n")
+			cbShortKeys := make([]string, 0, len(cbShortMap))
+			for k := range cbShortMap {
+				cbShortKeys = append(cbShortKeys, k)
+			}
+			sort.Strings(cbShortKeys)
+			for _, k := range cbShortKeys {
+				fmt.Fprintf(&sb, "circuit_breaker_requests_short_circuited_total{upstream=%q} %d\n", k, cbShortMap[k])
+			}
+		}
+
+		if len(cbProbeMap) > 0 {
+			sb.WriteString("\n# HELP circuit_breaker_half_open_probes_total Total number of probe requests in half-open state.\n")
+			sb.WriteString("# TYPE circuit_breaker_half_open_probes_total counter\n")
+			cbProbeKeys := make([]probeKey, 0, len(cbProbeMap))
+			for k := range cbProbeMap {
+				cbProbeKeys = append(cbProbeKeys, k)
+			}
+			sort.Slice(cbProbeKeys, func(i, j int) bool {
+				if cbProbeKeys[i].Upstream != cbProbeKeys[j].Upstream {
+					return cbProbeKeys[i].Upstream < cbProbeKeys[j].Upstream
+				}
+				return cbProbeKeys[i].Result < cbProbeKeys[j].Result
+			})
+			for _, k := range cbProbeKeys {
+				fmt.Fprintf(&sb, "circuit_breaker_half_open_probes_total{result=%q,upstream=%q} %d\n", k.Result, k.Upstream, cbProbeMap[k])
+			}
+		}
+
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(sb.String()))
 	})
 }
-

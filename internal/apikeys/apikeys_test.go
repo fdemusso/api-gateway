@@ -173,4 +173,3 @@ func TestMiddleware_EmptyClients(t *testing.T) {
 		t.Errorf("got status %d, want %d", rec.Code, http.StatusUnauthorized)
 	}
 }
-
