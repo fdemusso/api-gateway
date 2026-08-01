@@ -17,6 +17,12 @@ rate_limit:
   refill_rate_per_sec: 10
   redis_addr: "localhost:6379"
   redis_timeout_ms: 200
+  circuit_breaker:
+    enabled: true
+    failure_threshold: 5
+    open_timeout: "10s"
+    half_open_max_probes: 2
+    half_open_success_threshold: 2
 routes:
   - name: "api-root"
     method: "GET"

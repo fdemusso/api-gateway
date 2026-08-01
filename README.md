@@ -1,6 +1,6 @@
 # API Gateway
 
-> A lightweight, production-grade Go HTTP reverse proxy and API Gateway featuring Redis-backed token bucket rate limiting, SHA-256 API key authentication with client identity context, in-memory upstream HTTP circuit breaking, per-route policy enforcement, and end-to-end deadline management.
+> A lightweight, production-grade Go HTTP reverse proxy and API Gateway featuring Redis-backed token bucket rate limiting with in-memory fallback & circuit breaking, SHA-256 API key authentication with client identity context, in-memory upstream HTTP circuit breaking, per-route policy enforcement, memory-optimized proxy buffer pooling, and end-to-end deadline management.
 
 ---
 
@@ -9,9 +9,10 @@
 ### What it is
 * A high-throughput, low-latency API Gateway written in idiomatic Go using standard library `net/http` and `httputil.ReverseProxy`.
 * An in-memory, thread-safe Upstream HTTP Circuit Breaker (`internal/resilience`) protecting gateway threads against cascading upstream failures with fast-fail `503 Service Unavailable` diagnostics.
-* A distributed, token-bucket rate limiter powered by Redis and atomic Lua scripts.
+* A distributed token-bucket rate limiter powered by Redis atomic Lua scripts, equipped with an **in-memory token bucket fallback** and an integrated **Redis Circuit Breaker** for resilience during Redis outages.
 * An authenticated entry point supporting SHA-256 hashed API key verification with client identity context propagation (`client_id`, `tier`, `auth_subject`).
-* A robust proxy enforcing request body payload limits, client deadlines, correlation ID tracking (`X-Request-Id`), and fail-open resilience.
+* A memory-optimized reverse proxy utilizing `sync.Pool` buffer pooling (`32 KB` allocations) for zero-allocation stream copying.
+* A robust proxy enforcing request body payload limits, client deadlines, correlation ID tracking (`X-Request-Id`), and degraded operational resilience.
 * A clean reference implementation built using a strict Vertical Slice Architecture (VSA) methodology.
 
 ### What it isn't
@@ -23,10 +24,10 @@
 
 ## 2. Features
 
-* **Reverse Proxying**: Method + path prefix matching with transparent header propagation (`X-Request-Id`).
+* **Reverse Proxying & Buffer Pooling**: Method + path prefix matching with transparent header propagation (`X-Request-Id`) and shared `sync.Pool` byte buffer management (`32 KB` allocations) to minimize heap fragmentation under high concurrency.
 * **Upstream HTTP Circuit Breaker**: In-memory state machine (`Closed`, `Open`, `Half-Open`) keyed by logical upstream references (`upstream_ref`). Intercepts transport errors (connection refused, timeouts, unexpected EOF) and HTTP `502`, `503`, `504` status codes (with optional `500` counting), returning fast `503 Service Unavailable` responses with `X-Circuit-Breaker: open`, `X-Upstream`, `Retry-After`, and standard JSON error body. 4xx client errors (401, 403, 404, 429) never trip the breaker.
-* **Distributed Rate Limiting**: Redis-backed token bucket algorithm with sub-millisecond atomic Lua execution.
-* **Fail-Open Rate Limiting**: If Redis experiences latency spikes or outages, rate-limiting fails open to maintain service availability while recording telemetry.
+* **Distributed & Resilient Rate Limiting**: Redis-backed token bucket algorithm with sub-millisecond atomic Lua execution.
+* **In-Memory Fallback & Redis Circuit Breaker**: If Redis experiences latency spikes, timeouts, or network outages, rate-limiting falls back to an in-memory token bucket rate limiter per API key rather than completely bypassing rate limits. If configured, a dedicated Redis Circuit Breaker fast-bypasses outbound network calls to Redis when OPEN, protecting gateway threads while enforcing local rate limits.
 * **SHA-256 API Key Authentication**: Header-based key validation (`X-API-Key`) hashed at runtime using SHA-256 and compared in constant-time (`crypto/subtle.ConstantTimeCompare`) against configured client hex digests. Zero plain-text credentials at rest.
 * **Client Identity Context**: Binds keys to structured client profiles (`client_id`, `tier`, `enabled`) and injects identity into request contexts for downstream logging, rate-limiting, and auditing.
 * **Per-Route Policy Enforcement**: Route-level `auth_required` and `circuit_breaker` overrides allow fine-grained protection on a per-route basis.
@@ -60,9 +61,9 @@ graph TD
 ### Request Pipeline Lifecycle
 1. **Observability & Request ID**: Middleware assigns or extracts `X-Request-Id` and initializes latency tracking.
 2. **Per-Route API Key Authentication**: If `auth_required: true` for the matched route, computes the SHA-256 hex digest of `X-API-Key`, compares it in constant-time against configured enabled clients, and injects `client_id`, `tier`, and `auth_subject="api_key"` into `r.Context()`. Rejects missing/invalid keys or disabled clients with HTTP 401.
-3. **Rate Limiting**: Checks Redis token bucket via atomic Lua script. Proceeds if allowed or if Redis is unreachable (fail-open).
+3. **Rate Limiting & Fallback**: Evaluates Redis Circuit Breaker state. If CLOSED/HALF-OPEN, checks Redis token bucket via atomic Lua script. If Redis times out, fails, or if circuit is OPEN, fast-bypasses Redis calls and falls back to an in-memory token bucket rate limiter per API key. If local bucket is depleted, returns HTTP 429 Too Many Requests with `Retry-After` header. Sets context outcome `rate_limit_backend_unavailable` for telemetry.
 4. **Circuit Breaker Policy Check**: Evaluates circuit state (`Closed`, `Open`, `Half-Open`) for the target `upstream_ref`. If `Open` or saturated `Half-Open`, short-circuits with `503 Service Unavailable`, `X-Circuit-Breaker: open`, `Retry-After: <secs>`, and standard JSON error response without making an outbound network call.
-5. **Proxy & Transport Accounting**: Wraps outbound `http.Transport`, captures transport errors (`dial tcp`, connection resets, timeouts) and HTTP error status codes, updates circuit counters (`OnResult`), and proxies to upstream with context deadline enforcement.
+5. **Proxy & Transport Accounting**: Wraps outbound `http.Transport`, utilizes `sync.Pool` byte buffer pooling (`32 KB` allocations) for zero-allocation stream copying, captures transport errors (`dial tcp`, connection resets, timeouts) and HTTP error status codes, updates circuit counters (`OnResult`), and proxies to upstream with context deadline enforcement.
 6. **Error Classification**: Maps failures cleanly to standard status codes (`401` Unauthorized, `404` Not Found, `413` Payload Too Large, `502` Bad Gateway, `503` Service Unavailable, `504` Gateway Timeout).
 
 ---
@@ -137,6 +138,12 @@ rate_limit:
   refill_rate_per_sec: 10
   redis_addr: "redis:6379"
   redis_timeout_ms: 200
+  circuit_breaker:
+    enabled: true
+    failure_threshold: 5
+    open_timeout: "10s"
+    half_open_max_probes: 3
+    half_open_success_threshold: 3
 
 circuit_breaker:
   enabled: true
@@ -216,8 +223,11 @@ API keys are never stored in plain text in configuration files or environment va
 ### Token Bucket over Fixed / Sliding Window
 The Token Bucket algorithm was selected because it allows natural traffic bursts up to `capacity` while strictly enforcing a smooth average refill rate over time (`refill_rate_per_sec`). Unlike fixed window algorithms, it prevents boundary-reset spike vulnerabilities.
 
-### Fail-Open Policy on Redis Outage
-If Redis is temporarily unavailable or times out (`redis_timeout_ms`), the rate-limiting middleware logs an error, increments a degraded operational metric, and **allows the request to proceed (fail-open)**. Dropping valid customer traffic during an internal infrastructure degradation is unacceptable for a primary entry gateway.
+### In-Memory Fallback & Circuit Breaking for Redis Rate Limiter
+If Redis experiences network outages, connection resets, or timeouts (`redis_timeout_ms`), the rate-limiting middleware does not simply fail open. Instead, it falls back to an **in-memory token bucket rate limiter** per API key, enforcing configured capacity and refill rates locally. Furthermore, when configured with a dedicated **Redis Circuit Breaker**, consecutive Redis failures trip the breaker to `OPEN`, fast-bypassing outbound network calls to Redis and immediately delegating rate checks to the local token bucket. Context outcomes are tagged with `rate_limit_backend_unavailable` for observability.
+
+### Memory-Optimized Proxy Buffer Pooling
+The reverse proxy incorporates a `sync.Pool` byte buffer pool (`32 KB` fixed allocation per buffer). Reusing buffers during stream copying (`httputil.ReverseProxy`) drastically reduces garbage collection pressure under heavy concurrent load.
 
 ---
 

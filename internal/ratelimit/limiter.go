@@ -2,16 +2,37 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/flaviodemusso/api-gateway/internal/shared/ctxkeys"
 	"github.com/flaviodemusso/api-gateway/internal/shared/httpx"
 	"github.com/redis/go-redis/v9"
 )
+
+var ErrCircuitOpen = errors.New("redis rate limit circuit breaker open")
+
+// CircuitBreaker defines the minimal interface required by Limiter to interact with a circuit breaker.
+type CircuitBreaker interface {
+	Allow() (allowed bool, state any)
+	OnResult(state any, err error)
+}
+
+// Option defines a functional option for configuring a Limiter.
+type Option func(*Limiter)
+
+// WithCircuitBreaker sets the circuit breaker for the Limiter.
+func WithCircuitBreaker(cb CircuitBreaker) Option {
+	return func(l *Limiter) {
+		l.cb = cb
+	}
+}
 
 const tokenBucketLua = `
 local key = KEYS[1]
@@ -71,31 +92,70 @@ type Config struct {
 	Timeout          time.Duration
 }
 
-// Limiter manages per-API-key distributed token buckets in Redis using atomic Lua scripts.
+type localBucket struct {
+	mutex      sync.Mutex
+	tokens     float64
+	lastRefill time.Time
+}
+
+// Limiter manages per-API-key distributed token buckets in Redis using atomic Lua scripts,
+// with an in-memory token bucket fallback when Redis is unavailable.
 type Limiter struct {
-	client RedisCmdable
-	script *redis.Script
-	cfg    Config
-	logger *slog.Logger
+	client       RedisCmdable
+	script       *redis.Script
+	cfg          Config
+	logger       *slog.Logger
+	localBuckets sync.Map
+	cb           CircuitBreaker
 }
 
 // New constructs a Redis-backed Limiter with the provided Config and logger.
-func New(client RedisCmdable, cfg Config, logger *slog.Logger) *Limiter {
+func New(client RedisCmdable, cfg Config, logger *slog.Logger, opts ...Option) *Limiter {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Limiter{
+	l := &Limiter{
 		client: client,
 		script: redis.NewScript(tokenBucketLua),
 		cfg:    cfg,
 		logger: logger,
 	}
+	for _, opt := range opts {
+		opt(l)
+	}
+	return l
 }
 
-// Allow checks if apiKey is permitted to make a request and consumes 1 token if allowed.
-// Returns (true, 0, nil) if allowed, (false, retryAfter, nil) if rate-limited,
-// or (true, 0, err) on Redis failure to fail open.
-func (l *Limiter) Allow(ctx context.Context, apiKey string) (bool, time.Duration, error) {
+func (l *Limiter) localAllow(apiKey string, now time.Time) (bool, time.Duration) {
+	val, _ := l.localBuckets.LoadOrStore(apiKey, &localBucket{
+		tokens:     l.cfg.Capacity,
+		lastRefill: now,
+	})
+	b := val.(*localBucket)
+
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+
+	elapsed := now.Sub(b.lastRefill).Seconds()
+	if elapsed > 0 {
+		b.tokens = math.Min(l.cfg.Capacity, b.tokens+(elapsed*l.cfg.RefillRatePerSec))
+		b.lastRefill = now
+	}
+
+	if b.tokens >= 1.0 {
+		b.tokens -= 1.0
+		return true, 0
+	}
+
+	needed := 1.0 - b.tokens
+	retrySecs := math.Ceil(needed / l.cfg.RefillRatePerSec)
+	if retrySecs < 1 {
+		retrySecs = 1
+	}
+	return false, time.Duration(retrySecs) * time.Second
+}
+
+func (l *Limiter) execRedisAllow(ctx context.Context, apiKey string) (bool, time.Duration, error) {
 	evalCtx, cancel := context.WithTimeout(ctx, l.cfg.Timeout)
 	defer cancel()
 
@@ -105,20 +165,40 @@ func (l *Limiter) Allow(ctx context.Context, apiKey string) (bool, time.Duration
 	res, err := l.script.Run(evalCtx, l.client, []string{redisKey}, l.cfg.Capacity, l.cfg.RefillRatePerSec, bufferSeconds).Result()
 	if err != nil {
 		// Do NOT log raw API key to prevent secret leakage in logs.
-		l.logger.Error("redis rate limit backend error, failing open", "error", err)
-		return true, 0, err
+		l.logger.Error("redis rate limit backend error, falling back to local token bucket", "error", err)
+		allowed, retryAfter := l.localAllow(apiKey, time.Now())
+		return allowed, retryAfter, err
 	}
 
 	arr, ok := res.([]interface{})
 	if !ok || len(arr) < 2 {
-		l.logger.Error("unexpected lua result from redis, failing open", "result", res)
-		return true, 0, fmt.Errorf("invalid lua response: %v", res)
+		l.logger.Error("unexpected lua result from redis, falling back to local token bucket", "result", res)
+		allowed, retryAfter := l.localAllow(apiKey, time.Now())
+		return allowed, retryAfter, fmt.Errorf("invalid lua response: %v", res)
 	}
 
 	allowed := arr[0].(int64) == 1
 	retryAfterSecs := arr[1].(int64)
 
 	return allowed, time.Duration(retryAfterSecs) * time.Second, nil
+}
+
+// Allow checks if apiKey is permitted to make a request and consumes 1 token if allowed.
+// Returns (true, 0, nil) if allowed, (false, retryAfter, nil) if rate-limited.
+// If Redis fails, delegates to in-memory fallback token bucket and returns (allowed, retryAfter, err).
+func (l *Limiter) Allow(ctx context.Context, apiKey string) (bool, time.Duration, error) {
+	if l.cb != nil {
+		cbAllowed, cbState := l.cb.Allow()
+		if !cbAllowed {
+			l.logger.Warn("redis rate limit circuit breaker is open, bypassing redis call")
+			allowed, retryAfter := l.localAllow(apiKey, time.Now())
+			return allowed, retryAfter, ErrCircuitOpen
+		}
+		allowed, retryAfter, err := l.execRedisAllow(ctx, apiKey)
+		l.cb.OnResult(cbState, err)
+		return allowed, retryAfter, err
+	}
+	return l.execRedisAllow(ctx, apiKey)
 }
 
 // Middleware returns an HTTP middleware enforcing rate limits per X-API-Key.
@@ -133,14 +213,12 @@ func Middleware(l *Limiter) func(http.Handler) http.Handler {
 
 			allowed, retryAfter, err := l.Allow(r.Context(), apiKey)
 			if err != nil {
-				// Fail-open: pass request upstream; do NOT set Retry-After header.
 				// Mark outcome in context so observability logs and metrics record "rate_limit_backend_unavailable".
 				ctx := ctxkeys.WithOutcome(r.Context(), "rate_limit_backend_unavailable")
 				if cr, ok := w.(interface{ RecordContext(context.Context) }); ok {
 					cr.RecordContext(ctx)
 				}
-				next.ServeHTTP(w, r.WithContext(ctx))
-				return
+				r = r.WithContext(ctx)
 			}
 
 			if !allowed {

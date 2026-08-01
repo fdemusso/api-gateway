@@ -402,3 +402,42 @@ routes:
 		t.Errorf("Route CircuitBreaker.FailureThreshold = %v, want 10", cfg.Routes[0].CircuitBreaker)
 	}
 }
+
+func TestLoad_RateLimit_CircuitBreaker(t *testing.T) {
+	path := writeTempConfig(t, `
+rate_limit:
+  capacity: 100
+  refill_rate_per_sec: 10
+  redis_addr: "localhost:6379"
+  redis_timeout_ms: 200
+  circuit_breaker:
+    enabled: true
+    failure_threshold: 4
+    open_timeout: "8s"
+    half_open_max_probes: 3
+    half_open_success_threshold: 3
+routes:
+  - name: "root"
+    method: "GET"
+    path_prefix: "/"
+    upstream: "http://localhost:9000"
+`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if cfg.RateLimit.CircuitBreaker == nil {
+		t.Fatalf("RateLimit.CircuitBreaker is nil, want non-nil")
+	}
+	if !cfg.RateLimit.CircuitBreaker.Enabled {
+		t.Errorf("RateLimit.CircuitBreaker.Enabled = false, want true")
+	}
+	if cfg.RateLimit.CircuitBreaker.FailureThreshold != 4 {
+		t.Errorf("RateLimit.CircuitBreaker.FailureThreshold = %d, want 4", cfg.RateLimit.CircuitBreaker.FailureThreshold)
+	}
+	if cfg.RateLimit.CircuitBreaker.OpenTimeout != 8*time.Second {
+		t.Errorf("RateLimit.CircuitBreaker.OpenTimeout = %v, want 8s", cfg.RateLimit.CircuitBreaker.OpenTimeout)
+	}
+}

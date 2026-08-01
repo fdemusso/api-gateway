@@ -47,7 +47,8 @@ func New(target *url.URL, cfg Config) http.Handler {
 	}
 
 	rp := &httputil.ReverseProxy{
-		Transport: transport,
+		Transport:  transport,
+		BufferPool: sharedBufferPool,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Header.Set("X-Request-Id", ctxkeys.RequestID(pr.In.Context()))

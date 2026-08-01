@@ -66,10 +66,11 @@ var allowedMethods = map[string]struct{}{
 
 // RateLimitConfig holds token bucket rate limiter configuration.
 type RateLimitConfig struct {
-	Capacity         float64       `yaml:"capacity"`
-	RefillRatePerSec float64       `yaml:"refill_rate_per_sec"`
-	RedisAddr        string        `yaml:"redis_addr"`
-	RedisTimeout     time.Duration `yaml:"redis_timeout_ms"`
+	Capacity         float64               `yaml:"capacity"`
+	RefillRatePerSec float64               `yaml:"refill_rate_per_sec"`
+	RedisAddr        string                `yaml:"redis_addr"`
+	RedisTimeout     time.Duration         `yaml:"redis_timeout_ms"`
+	CircuitBreaker   *CircuitBreakerConfig `yaml:"circuit_breaker"`
 }
 
 // Config is the fully parsed, typed gateway configuration.
@@ -95,10 +96,11 @@ type Config struct {
 }
 
 type rawRateLimitConfig struct {
-	Capacity         float64 `yaml:"capacity"`
-	RefillRatePerSec float64 `yaml:"refill_rate_per_sec"`
-	RedisAddr        string  `yaml:"redis_addr"`
-	RedisTimeoutMS   int     `yaml:"redis_timeout_ms"`
+	Capacity         float64                  `yaml:"capacity"`
+	RefillRatePerSec float64                  `yaml:"refill_rate_per_sec"`
+	RedisAddr        string                   `yaml:"redis_addr"`
+	RedisTimeoutMS   int                      `yaml:"redis_timeout_ms"`
+	CircuitBreaker   *rawCircuitBreakerConfig `yaml:"circuit_breaker"`
 }
 
 type rawCircuitBreakerConfig struct {
@@ -220,6 +222,24 @@ func Load(path string) (Config, error) {
 		cfg.RateLimit.RedisTimeout = time.Duration(raw.RateLimit.RedisTimeoutMS) * time.Millisecond
 	}
 
+	if raw.RateLimit.CircuitBreaker != nil {
+		cb := CircuitBreakerConfig{
+			Enabled:                  raw.RateLimit.CircuitBreaker.Enabled,
+			FailureThreshold:         raw.RateLimit.CircuitBreaker.FailureThreshold,
+			HalfOpenMaxProbes:        raw.RateLimit.CircuitBreaker.HalfOpenMaxProbes,
+			HalfOpenSuccessThreshold: raw.RateLimit.CircuitBreaker.HalfOpenSuccessThreshold,
+			CountHTTP500:             raw.RateLimit.CircuitBreaker.CountHTTP500,
+		}
+		if raw.RateLimit.CircuitBreaker.OpenTimeout != "" {
+			d, err := time.ParseDuration(raw.RateLimit.CircuitBreaker.OpenTimeout)
+			if err != nil {
+				return Config{}, fmt.Errorf("config: parse rate_limit circuit_breaker open_timeout: %w", err)
+			}
+			cb.OpenTimeout = d
+		}
+		cfg.RateLimit.CircuitBreaker = &cb
+	}
+
 	if raw.ShutdownDrainTimeout != "" {
 		d, err := time.ParseDuration(raw.ShutdownDrainTimeout)
 		if err != nil {
@@ -287,6 +307,21 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.CircuitBreaker.HalfOpenSuccessThreshold == 0 {
 		cfg.CircuitBreaker.HalfOpenSuccessThreshold = 3
+	}
+
+	if cfg.RateLimit.CircuitBreaker != nil {
+		if cfg.RateLimit.CircuitBreaker.FailureThreshold == 0 {
+			cfg.RateLimit.CircuitBreaker.FailureThreshold = cfg.CircuitBreaker.FailureThreshold
+		}
+		if cfg.RateLimit.CircuitBreaker.OpenTimeout == 0 {
+			cfg.RateLimit.CircuitBreaker.OpenTimeout = cfg.CircuitBreaker.OpenTimeout
+		}
+		if cfg.RateLimit.CircuitBreaker.HalfOpenMaxProbes == 0 {
+			cfg.RateLimit.CircuitBreaker.HalfOpenMaxProbes = cfg.CircuitBreaker.HalfOpenMaxProbes
+		}
+		if cfg.RateLimit.CircuitBreaker.HalfOpenSuccessThreshold == 0 {
+			cfg.RateLimit.CircuitBreaker.HalfOpenSuccessThreshold = cfg.CircuitBreaker.HalfOpenSuccessThreshold
+		}
 	}
 
 	for i := range cfg.Routes {
@@ -427,6 +462,20 @@ func validate(cfg Config) error {
 	}
 	if cfg.RateLimit.RedisTimeout <= 0 {
 		return errors.New("config: rate_limit redis_timeout_ms must be > 0")
+	}
+	if cfg.RateLimit.CircuitBreaker != nil && cfg.RateLimit.CircuitBreaker.Enabled {
+		if cfg.RateLimit.CircuitBreaker.FailureThreshold <= 0 {
+			return errors.New("config: rate_limit circuit_breaker failure_threshold must be > 0")
+		}
+		if cfg.RateLimit.CircuitBreaker.OpenTimeout <= 0 {
+			return errors.New("config: rate_limit circuit_breaker open_timeout must be > 0")
+		}
+		if cfg.RateLimit.CircuitBreaker.HalfOpenMaxProbes <= 0 {
+			return errors.New("config: rate_limit circuit_breaker half_open_max_probes must be > 0")
+		}
+		if cfg.RateLimit.CircuitBreaker.HalfOpenSuccessThreshold <= 0 {
+			return errors.New("config: rate_limit circuit_breaker half_open_success_threshold must be > 0")
+		}
 	}
 	if cfg.CircuitBreaker.Enabled {
 		if cfg.CircuitBreaker.FailureThreshold <= 0 {

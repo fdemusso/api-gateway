@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -171,6 +172,59 @@ func TestLimiter_FailOpen(t *testing.T) {
 	}
 }
 
+func TestLimiter_FallbackLocalLimit(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	addr := mr.Addr()
+	mr.Close() // Simulate Redis outage
+
+	ctx := context.Background()
+	rClient := redis.NewClient(&redis.Options{
+		Addr:        addr,
+		DialTimeout: 50 * time.Millisecond,
+	})
+	defer rClient.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	limiter := New(rClient, Config{
+		Capacity:         1.0,
+		RefillRatePerSec: 1.0,
+		Timeout:          50 * time.Millisecond,
+	}, logger)
+
+	// 1st request: allowed via local bucket fallback
+	allowed1, retryAfter1, err1 := limiter.Allow(ctx, "key-fallback")
+	if err1 == nil {
+		t.Fatalf("expected error on closed Redis, got nil")
+	}
+	if !allowed1 || retryAfter1 != 0 {
+		t.Fatalf("1st fallback request: got allowed=%v retryAfter=%v, want true, 0", allowed1, retryAfter1)
+	}
+
+	// 2nd request: depleted local bucket, rate-limited
+	allowed2, retryAfter2, err2 := limiter.Allow(ctx, "key-fallback")
+	if err2 == nil {
+		t.Fatalf("expected error on closed Redis, got nil")
+	}
+	if allowed2 || retryAfter2 != 1*time.Second {
+		t.Fatalf("2nd fallback request: got allowed=%v retryAfter=%v, want false, 1s", allowed2, retryAfter2)
+	}
+
+	// Wait 1.1s for local bucket to refill
+	time.Sleep(1100 * time.Millisecond)
+
+	// 3rd request: refilled, allowed again
+	allowed3, retryAfter3, err3 := limiter.Allow(ctx, "key-fallback")
+	if err3 == nil {
+		t.Fatalf("expected error on closed Redis, got nil")
+	}
+	if !allowed3 || retryAfter3 != 0 {
+		t.Fatalf("3rd fallback request: got allowed=%v retryAfter=%v, want true, 0", allowed3, retryAfter3)
+	}
+}
+
 func TestMiddleware(t *testing.T) {
 	mr, err := miniredis.Run()
 	if err != nil {
@@ -293,5 +347,200 @@ func TestMiddleware_FailOpen_RecordsContextOutcome(t *testing.T) {
 	}
 	if rec.Header().Get("Retry-After") != "" {
 		t.Errorf("Retry-After header should NOT be set on fail-open response")
+	}
+}
+
+func TestMiddleware_Fallback_RateLimitsWhenDepleted(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	addr := mr.Addr()
+	mr.Close() // Simulate Redis outage
+
+	rClient := redis.NewClient(&redis.Options{
+		Addr:        addr,
+		DialTimeout: 50 * time.Millisecond,
+	})
+	defer rClient.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	limiter := New(rClient, Config{
+		Capacity:         1.0,
+		RefillRatePerSec: 0.5,
+		Timeout:          50 * time.Millisecond,
+	}, logger)
+
+	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mw := Middleware(limiter)(nextHandler)
+
+	// Req 1: allowed via fallback
+	req1 := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req1.Header.Set("X-API-Key", "test-key-fallback")
+	rec1 := &fakeRecorder{ResponseWriter: httptest.NewRecorder()}
+	mw.ServeHTTP(rec1, req1)
+	if rec1.Header().Get("Retry-After") != "" {
+		t.Errorf("1st fallback req: unexpected Retry-After header %q", rec1.Header().Get("Retry-After"))
+	}
+
+	// Req 2: rate-limited by fallback (429)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req2.Header.Set("X-API-Key", "test-key-fallback")
+	rec2 := &fakeRecorder{ResponseWriter: httptest.NewRecorder()}
+	mw.ServeHTTP(rec2, req2)
+	if rec2.Header().Get("Retry-After") != "2" {
+		t.Errorf("2nd fallback req: Retry-After header = %q, want %q", rec2.Header().Get("Retry-After"), "2")
+	}
+	if outcome := ctxkeys.Outcome(rec2.recordedContext); outcome != "rate_limit_backend_unavailable" {
+		t.Errorf("2nd fallback req: recorded context outcome = %q, want rate_limit_backend_unavailable", outcome)
+	}
+}
+
+type mockCircuitBreaker struct {
+	allowed        bool
+	state          any
+	onResultCalled bool
+	lastState      any
+	lastErr        error
+}
+
+func (m *mockCircuitBreaker) Allow() (bool, any) {
+	return m.allowed, m.state
+}
+
+func (m *mockCircuitBreaker) OnResult(state any, err error) {
+	m.onResultCalled = true
+	m.lastState = state
+	m.lastErr = err
+}
+
+func TestLimiter_CircuitBreaker_Open(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	defer mr.Close()
+
+	ctx := context.Background()
+	cb := &mockCircuitBreaker{
+		allowed: false,
+		state:   "OPEN",
+	}
+
+	rClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rClient.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	limiter := New(rClient, Config{
+		Capacity:         1.0,
+		RefillRatePerSec: 1.0,
+		Timeout:          200 * time.Millisecond,
+	}, logger, WithCircuitBreaker(cb))
+
+	// 1st call: CB open, should bypass Redis and allow via local bucket fallback, returning ErrCircuitOpen
+	allowed, retryAfter, err := limiter.Allow(ctx, "cb-key")
+	if !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("got err = %v, want ErrCircuitOpen", err)
+	}
+	if !allowed || retryAfter != 0 {
+		t.Fatalf("got allowed = %v, retryAfter = %v, want true, 0", allowed, retryAfter)
+	}
+	if cb.onResultCalled {
+		t.Fatalf("OnResult should not be called when circuit breaker is open")
+	}
+
+	// 2nd call: CB open, local bucket depleted, should return false, 1s, ErrCircuitOpen
+	allowed2, retryAfter2, err2 := limiter.Allow(ctx, "cb-key")
+	if !errors.Is(err2, ErrCircuitOpen) {
+		t.Fatalf("got err = %v, want ErrCircuitOpen", err2)
+	}
+	if allowed2 || retryAfter2 != 1*time.Second {
+		t.Fatalf("got allowed = %v, retryAfter = %v, want false, 1s", allowed2, retryAfter2)
+	}
+}
+
+func TestLimiter_CircuitBreaker_Closed_Success(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	defer mr.Close()
+
+	ctx := context.Background()
+	cb := &mockCircuitBreaker{
+		allowed: true,
+		state:   "CLOSED",
+	}
+
+	rClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rClient.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	limiter := New(rClient, Config{
+		Capacity:         2.0,
+		RefillRatePerSec: 1.0,
+		Timeout:          200 * time.Millisecond,
+	}, logger, WithCircuitBreaker(cb))
+
+	allowed, retryAfter, err := limiter.Allow(ctx, "cb-key-success")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !allowed || retryAfter != 0 {
+		t.Fatalf("got allowed = %v, retryAfter = %v, want true, 0", allowed, retryAfter)
+	}
+	if !cb.onResultCalled {
+		t.Fatalf("expected OnResult to be called")
+	}
+	if cb.lastState != "CLOSED" {
+		t.Errorf("lastState = %v, want CLOSED", cb.lastState)
+	}
+	if cb.lastErr != nil {
+		t.Errorf("lastErr = %v, want nil", cb.lastErr)
+	}
+}
+
+func TestLimiter_CircuitBreaker_Closed_Failure(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis.Run: %v", err)
+	}
+	addr := mr.Addr()
+	mr.Close() // Simulate Redis failure
+
+	ctx := context.Background()
+	cb := &mockCircuitBreaker{
+		allowed: true,
+		state:   "CLOSED",
+	}
+
+	rClient := redis.NewClient(&redis.Options{
+		Addr:        addr,
+		DialTimeout: 50 * time.Millisecond,
+	})
+	defer rClient.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	limiter := New(rClient, Config{
+		Capacity:         1.0,
+		RefillRatePerSec: 1.0,
+		Timeout:          50 * time.Millisecond,
+	}, logger, WithCircuitBreaker(cb))
+
+	allowed, retryAfter, err := limiter.Allow(ctx, "cb-key-fail")
+	if err == nil {
+		t.Fatalf("expected error on failed Redis, got nil")
+	}
+	if !allowed || retryAfter != 0 {
+		t.Fatalf("got allowed = %v, retryAfter = %v, want true, 0 (local fallback)", allowed, retryAfter)
+	}
+	if !cb.onResultCalled {
+		t.Fatalf("expected OnResult to be called on Redis failure")
+	}
+	if cb.lastErr == nil {
+		t.Fatalf("expected non-nil lastErr in OnResult")
 	}
 }

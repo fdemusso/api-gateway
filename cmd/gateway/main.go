@@ -67,10 +67,29 @@ func main() {
 	}
 	resilienceTransport := resilience.NewTransport(baseTransport)
 
+	redisCBCfg := resilience.Config{
+		Enabled:                  true,
+		FailureThreshold:         5,
+		OpenTimeout:              10 * time.Second,
+		HalfOpenMaxProbes:        2,
+		HalfOpenSuccessThreshold: 2,
+	}
+	if cfg.RateLimit.CircuitBreaker != nil {
+		redisCBCfg = resilience.Config{
+			Enabled:                  cfg.RateLimit.CircuitBreaker.Enabled,
+			FailureThreshold:         cfg.RateLimit.CircuitBreaker.FailureThreshold,
+			OpenTimeout:              cfg.RateLimit.CircuitBreaker.OpenTimeout,
+			HalfOpenMaxProbes:        cfg.RateLimit.CircuitBreaker.HalfOpenMaxProbes,
+			HalfOpenSuccessThreshold: cfg.RateLimit.CircuitBreaker.HalfOpenSuccessThreshold,
+		}
+	}
+	redisCB := resilienceManager.GetOrRegister("redis_ratelimit", redisCBCfg)
+
 	rateLimiter := ratelimit.New(redisClient, ratelimit.Config{
 		Capacity:         cfg.RateLimit.Capacity,
 		RefillRatePerSec: cfg.RateLimit.RefillRatePerSec,
-	}, logger)
+		Timeout:          cfg.RateLimit.RedisTimeout,
+	}, logger, ratelimit.WithCircuitBreaker(&redisCBAdapter{cb: redisCB}))
 	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
 	apiClients := make([]apikeys.Client, 0, len(cfg.Clients))
 	for _, c := range cfg.Clients {
@@ -187,4 +206,24 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+type redisCBAdapter struct {
+	cb *resilience.CircuitBreaker
+}
+
+func (a *redisCBAdapter) Allow() (bool, any) {
+	if a.cb == nil {
+		return true, nil
+	}
+	return a.cb.Allow()
+}
+
+func (a *redisCBAdapter) OnResult(state any, err error) {
+	if a.cb == nil {
+		return
+	}
+	if s, ok := state.(resilience.State); ok {
+		a.cb.OnResult(s, err, 0)
+	}
 }
