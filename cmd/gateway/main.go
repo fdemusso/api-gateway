@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +26,7 @@ import (
 	"github.com/flaviodemusso/api-gateway/internal/ratelimit"
 	"github.com/flaviodemusso/api-gateway/internal/resilience"
 	"github.com/flaviodemusso/api-gateway/internal/routing"
+	redisdb "github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -67,6 +70,86 @@ func main() {
 	}
 	resilienceTransport := resilience.NewTransport(baseTransport)
 
+	initialHandler, err := buildHandlerTree(&cfg, logger, redisClient, reg, resilienceManager, resilienceTransport)
+	if err != nil {
+		logger.Error("failed to build initial handler tree", "error", err)
+		os.Exit(1)
+	}
+
+	snapshot := httpserver.NewHandlerSnapshot(initialHandler)
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	reloadCh := make(chan os.Signal, 1)
+	signal.Notify(reloadCh, syscall.SIGHUP)
+	defer signal.Stop(reloadCh)
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-reloadCh:
+				logger.Info("SIGHUP received, reloading configuration", "path", *configPath)
+				newCfg, err := config.Load(*configPath)
+				if err != nil {
+					logger.Error("config reload failed", "path", *configPath, "error", err)
+					continue
+				}
+				newHandler, err := buildHandlerTree(&newCfg, logger, redisClient, reg, resilienceManager, resilienceTransport)
+				if err != nil {
+					logger.Error("handler tree rebuild failed on reload", "path", *configPath, "error", err)
+					continue
+				}
+				snapshot.Swap(newHandler)
+				logger.Info("config hot-reloaded successfully", "path", *configPath)
+			}
+		}
+	}()
+
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", reg.Handler())
+
+	errCh := make(chan error, 2)
+	go func() {
+		if err := httpserver.Run(ctx, cfg.MetricsAddr, metricsMux, cfg.ShutdownDrainTimeout); err != nil {
+			cancel()
+			errCh <- err
+		} else {
+			errCh <- nil
+		}
+	}()
+	go func() {
+		if err := httpserver.Run(ctx, cfg.ListenAddr, snapshot, cfg.ShutdownDrainTimeout); err != nil {
+			cancel()
+			errCh <- err
+		} else {
+			errCh <- nil
+		}
+	}()
+
+	err1 := <-errCh
+	err2 := <-errCh
+
+	if err1 != nil {
+		logger.Error("server exited with error", "error", err1)
+		os.Exit(1)
+	}
+	if err2 != nil {
+		logger.Error("server exited with error", "error", err2)
+		os.Exit(1)
+	}
+}
+
+func buildHandlerTree(
+	cfg *config.Config,
+	logger *slog.Logger,
+	redisClient *redisdb.Client,
+	reg *observability.Registry,
+	resManager *resilience.Manager,
+	resTransport http.RoundTripper,
+) (http.Handler, error) {
 	redisCBCfg := resilience.Config{
 		Enabled:                  true,
 		FailureThreshold:         5,
@@ -83,7 +166,7 @@ func main() {
 			HalfOpenSuccessThreshold: cfg.RateLimit.CircuitBreaker.HalfOpenSuccessThreshold,
 		}
 	}
-	redisCB := resilienceManager.GetOrRegister("redis_ratelimit", redisCBCfg)
+	redisCB := resManager.GetOrRegister("redis_ratelimit", redisCBCfg)
 
 	rateLimiter := ratelimit.New(redisClient, ratelimit.Config{
 		Capacity:         cfg.RateLimit.Capacity,
@@ -91,6 +174,7 @@ func main() {
 		Timeout:          cfg.RateLimit.RedisTimeout,
 	}, logger, ratelimit.WithCircuitBreaker(&redisCBAdapter{cb: redisCB}))
 	rateLimitMiddleware := ratelimit.Middleware(rateLimiter)
+
 	apiClients := make([]apikeys.Client, 0, len(cfg.Clients))
 	for _, c := range cfg.Clients {
 		apiClients = append(apiClients, apikeys.Client{
@@ -106,13 +190,12 @@ func main() {
 	for _, r := range cfg.Routes {
 		target, err := url.Parse(r.Upstream)
 		if err != nil {
-			logger.Error("invalid upstream URL", "upstream", r.Upstream, "error", err)
-			os.Exit(1)
+			return nil, fmt.Errorf("invalid upstream URL %q: %w", r.Upstream, err)
 		}
 		h := proxy.New(target, proxy.Config{
 			MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			UpstreamTimeout:     cfg.UpstreamRequestTimeout,
-			Transport:           resilienceTransport,
+			Transport:           resTransport,
 		})
 
 		cbCfg := resilience.Config{
@@ -143,9 +226,9 @@ func main() {
 		if upstreamRef == "" {
 			upstreamRef = r.Name
 		}
-		resilienceManager.GetOrRegister(upstreamRef, cbCfg)
+		resManager.GetOrRegister(upstreamRef, cbCfg)
 
-		handler := resilience.Middleware(resilienceManager, upstreamRef)(h)
+		handler := resilience.Middleware(resManager, upstreamRef)(h)
 		handler = rateLimitMiddleware(handler)
 		if r.AuthRequired {
 			handler = apiKeyMiddleware(handler)
@@ -162,43 +245,7 @@ func main() {
 	mux.Handle("/healthz", healthcheck.Handler())
 	mux.Handle("/", router)
 
-	handler := observability.Middleware(logger, reg)(mux)
-
-	metricsMux := http.NewServeMux()
-	metricsMux.Handle("/metrics", reg.Handler())
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
-	errCh := make(chan error, 2)
-	go func() {
-		if err := httpserver.Run(ctx, cfg.MetricsAddr, metricsMux, cfg.ShutdownDrainTimeout); err != nil {
-			cancel()
-			errCh <- err
-		} else {
-			errCh <- nil
-		}
-	}()
-	go func() {
-		if err := httpserver.Run(ctx, cfg.ListenAddr, handler, cfg.ShutdownDrainTimeout); err != nil {
-			cancel()
-			errCh <- err
-		} else {
-			errCh <- nil
-		}
-	}()
-
-	err1 := <-errCh
-	err2 := <-errCh
-
-	if err1 != nil {
-		logger.Error("server exited with error", "error", err1)
-		os.Exit(1)
-	}
-	if err2 != nil {
-		logger.Error("server exited with error", "error", err2)
-		os.Exit(1)
-	}
+	return observability.Middleware(logger, reg)(mux), nil
 }
 
 func envOrDefault(key, def string) string {
